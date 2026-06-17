@@ -2277,8 +2277,10 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 			stream_ring_clean(connection->obuf);
 		}
 
-		if (connection->ibuf_work)
-			ringbuf_wipe(connection->ibuf_work);
+		if (connection->ibuf_work) {
+			ringbuf_del(connection->ibuf_work);
+			connection->ibuf_work = NULL;
+		}
 
 		if (connection->curr) {
 			stream_free(connection->curr);
