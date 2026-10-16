@@ -82,6 +82,7 @@ void bgp_writes_off(struct peer_connection *connection)
 
 	event_cancel_async(fpt->master, &connection->t_write, NULL);
 	event_cancel(&connection->t_generate_updgrp_packets);
+	UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 }
 
 void bgp_reads_on(struct peer_connection *connection)
@@ -130,6 +131,7 @@ static void bgp_process_writes(struct event *event)
 	struct peer_connection *connection = EVENT_ARG(event);
 	uint16_t status;
 	bool reschedule = false;
+	bool resume = false;
 	bool fatal = false;
 	struct frr_pthread *fpt = bgp_pth_io;
 
@@ -146,6 +148,10 @@ static void bgp_process_writes(struct event *event)
 		status = bgp_write(connection);
 		reschedule = (stream_ring_count(connection->obuf) != 0);
 		bgp_outq_full_update(connection, stream_ring_count(connection->obuf));
+		resume = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) &&
+			 stream_ring_count(connection->obuf) <= bm->outq_limit / 2;
+		if (resume)
+			UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 
 		/* problem */
 		if (CHECK_FLAG(status, BGP_IO_FATAL_ERR)) {
@@ -166,6 +172,10 @@ static void bgp_process_writes(struct event *event)
 		if (!reschedule)
 			event_cancel(&connection->t_write);
 	}
+
+	if (resume && !fatal)
+		BGP_UPDATE_GROUP_TIMER_ON(&connection->t_generate_updgrp_packets,
+					  bgp_generate_updgrp_packets);
 
 	/* If suppress fib pending is enabled, route is advertised to peers when
 	 * the status is received from the FIB. The delay is added
