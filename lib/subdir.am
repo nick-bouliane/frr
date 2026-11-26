@@ -112,6 +112,7 @@ lib_libfrr_la_SOURCES = \
 	lib/segment_routing.c \
 	lib/srcdest_table.c \
 	lib/stream.c \
+	lib/stream_ring.c \
 	lib/strformat.c \
 	lib/strlcat.c \
 	lib/strlcpy.c \
@@ -302,6 +303,7 @@ nobase_pkginclude_HEADERS += \
 	lib/srcdest_table.h \
 	lib/srte.h \
 	lib/stream.h \
+	lib/stream_ring.h \
 	lib/systemd.h \
 	lib/table.h \
 	lib/termtable.h \
