@@ -12,6 +12,7 @@
 #include "frrevent.h"
 #include "log.h"
 #include "stream.h"
+#include "stream_ring.h"
 #include "ringbuf.h"
 #include "memory.h"
 #include "plist.h"
@@ -2270,7 +2271,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		if (connection->ibuf)
 			stream_fifo_clean(connection->ibuf);
 		if (connection->obuf)
-			stream_fifo_clean(connection->obuf);
+			stream_ring_clean(connection->obuf);
 
 		if (connection->ibuf_work)
 			ringbuf_wipe(connection->ibuf_work);

@@ -9,6 +9,7 @@
 #include "frrevent.h"
 #include "buffer.h"
 #include "stream.h"
+#include "stream_ring.h"
 #include "ringbuf.h"
 #include "command.h"
 #include "sockunion.h"
@@ -1319,7 +1320,7 @@ void bgp_peer_connection_buffers_free(struct peer_connection *connection)
 		}
 
 		if (connection->obuf) {
-			stream_fifo_free(connection->obuf);
+			stream_ring_free(connection->obuf);
 			connection->obuf = NULL;
 		}
 
@@ -1380,7 +1381,7 @@ struct peer_connection *bgp_peer_connection_new(struct peer *peer, const union s
 	connection->fd = -1;
 
 	connection->ibuf = stream_fifo_new();
-	connection->obuf = stream_fifo_new();
+	connection->obuf = stream_ring_new();
 	pthread_mutex_init(&connection->io_mtx, NULL);
 
 	/* We use a larger buffer for peer->obuf_work in the event that:

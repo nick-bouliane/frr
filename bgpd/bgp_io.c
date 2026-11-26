@@ -16,6 +16,7 @@
 #include "memory.h"		// for MTYPE_TMP, XCALLOC, XFREE
 #include "network.h"		// for ERRNO_IO_RETRY
 #include "stream.h"		// for stream_get_endp, stream_getw_from, str...
+#include "stream_ring.h"	// for stream_ring_peek, stream_ring_pop, str...
 #include "ringbuf.h"		// for ringbuf_remain, ringbuf_peek, ringbuf_...
 #include "frrevent.h"		// for event, EVENT_ARG, thread...
 
@@ -66,18 +67,15 @@ void bgp_writes_off(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
 	struct frr_pthread *fpt = bgp_pth_io;
-	struct stream *s;
 
 	assert(fpt->running);
 
 	UNSET_FLAG(peer->connection->thread_flags, PEER_THREAD_WRITES_ON);
 
-	/* Clear out the write fifo */
+	/* Clear out the write queue */
 	frr_with_mutex (&connection->io_mtx) {
-		if (connection->obuf != NULL) {
-			while ((s = stream_fifo_pop(connection->obuf)) != NULL)
-				stream_free(s);
-		}
+		if (connection->obuf != NULL)
+			stream_ring_clean(connection->obuf);
 	}
 
 	event_cancel_async(fpt->master, &connection->t_write, NULL);
@@ -144,7 +142,7 @@ static void bgp_process_writes(struct event *event)
 
 	frr_with_mutex (&connection->io_mtx) {
 		status = bgp_write(connection);
-		reschedule = (stream_fifo_head(connection->obuf) != NULL);
+		reschedule = (stream_ring_count(connection->obuf) != 0);
 
 		/* problem */
 		if (CHECK_FLAG(status, BGP_IO_FATAL_ERR)) {
@@ -334,6 +332,11 @@ done:
  * peer->wpkt_quanta and the number of packets on the output buffer, unless an
  * error occurs.
  *
+ * Packets on the output buffer may be shared with other peers, so they are
+ * not modified here. When the socket takes a part of a packet only, the packet
+ * stays at the head of the output buffer, which keeps the number of bytes
+ * that were written as its offset.
+ *
  * If write() returns an error, the appropriate FSM event is generated.
  *
  * The return value is equal to the number of packets written
@@ -355,6 +358,7 @@ static uint16_t bgp_write(struct peer_connection *connection)
 	unsigned int iovsz;
 	unsigned int strmsz;
 	unsigned int total_written;
+	size_t offset = 0;
 	time_t now;
 
 	wpkt_quanta_old = atomic_load_explicit(&peer->bgp->wpkt_quanta,
@@ -363,7 +367,7 @@ static uint16_t bgp_write(struct peer_connection *connection)
 	struct stream **streams = ostreams;
 	struct iovec iov[wpkt_quanta_old];
 
-	s = stream_fifo_head(connection->obuf);
+	s = stream_ring_peek(connection->obuf, 0);
 
 	if (!s)
 		goto done;
@@ -374,10 +378,16 @@ static uint16_t bgp_write(struct peer_connection *connection)
 		iov[iovsz].iov_base = STREAM_DATA(s) + s->getp;
 		iov[iovsz].iov_len = STREAM_READABLE(s);
 		writenum += STREAM_READABLE(s);
-		s = s->next;
 		++iovsz;
 		++count;
+		s = stream_ring_peek(connection->obuf, count);
 	}
+
+	/* Skip the part of the first packet that was written earlier */
+	offset = stream_ring_get_offset(connection->obuf);
+	iov[0].iov_base = STREAM_DATA(ostreams[0]) + ostreams[0]->getp + offset;
+	iov[0].iov_len -= offset;
+	writenum -= offset;
 
 	strmsz = iovsz;
 	total_written = 0;
@@ -417,28 +427,30 @@ static uint16_t bgp_write(struct peer_connection *connection)
 			memmove(&iov, &iov[msg_written],
 				sizeof(iov[0]) * iovsz);
 			streams = &streams[msg_written];
-			stream_forward_getp(streams[0], num);
-			iov[0].iov_base = STREAM_DATA(streams[0]) + streams[0]->getp;
-			iov[0].iov_len = STREAM_READABLE(streams[0]);
+			if (msg_written)
+				offset = 0;
+			offset += num;
+			iov[0].iov_base = STREAM_DATA(streams[0]) + streams[0]->getp + offset;
+			iov[0].iov_len = STREAM_READABLE(streams[0]) - offset;
 
 			writenum -= num;
 			num = 0;
 			assert(writenum > 0);
 		} else {
 			total_written = strmsz;
+			offset = 0;
 		}
 
 	} while (num != writenum);
 
 	/* Handle statistics */
 	for (unsigned int i = 0; i < total_written; i++) {
-		s = stream_fifo_pop(connection->obuf);
+		s = stream_ring_pop(connection->obuf);
 
 		assert(s == ostreams[i]);
 
 		/* Retrieve BGP packet type. */
-		stream_set_getp(s, BGP_MARKER_SIZE + 2);
-		type = stream_getc(s);
+		type = stream_getc_from(s, BGP_MARKER_SIZE + 2);
 
 		switch (type) {
 		case BGP_MSG_OPEN:
@@ -486,6 +498,10 @@ static uint16_t bgp_write(struct peer_connection *connection)
 		ostreams[i] = NULL;
 		update_last_write = 1;
 	}
+
+	/* Remember how far we got into the packet that is first now */
+	if (offset)
+		stream_ring_set_offset(connection->obuf, offset);
 
 done : {
 	now = monotime(NULL);
