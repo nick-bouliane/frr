@@ -53,6 +53,11 @@ int main(void)
 	printfrr("l: 0x%x\n", stream_getl(s));
 	printfrr("q: 0x%" PRIx64 "\n", stream_getq(s));
 
+	/* a stream outlives all of its holders but the last */
+	stream_ref(s);
+	stream_free(s);
+	printfrr("shared c: 0x%hhx\n", stream_getc_from(s, 0));
+
 	stream_free(s);
 	return 0;
 }
