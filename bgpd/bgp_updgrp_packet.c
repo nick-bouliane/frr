@@ -331,21 +331,31 @@ void bpacket_queue_show_vty(struct bpacket_queue *q, struct vty *vty)
 	return;
 }
 
+/*
+ * Get the packet to send to a peer out of a packet of its subgroup.
+ *
+ * The packet of the subgroup carries the next hop that the attributes had
+ * when it was built. Most peers are sent that packet as it is, and share its
+ * buffer with the subgroup and with each other. A peer that has to be sent a
+ * next hop of its own gets a private copy that carries it.
+ *
+ * Either way the caller owns a reference on the stream that is returned, and
+ * may read it only.
+ */
 struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 					 struct peer_af *paf)
 {
-	struct stream *s = NULL;
+	struct stream *s = pkt->buffer;
 	bpacket_attr_vec *vec;
 	struct peer *peer;
 	struct bgp_filter *filter;
 
-	s = stream_dup(pkt->buffer);
 	peer = PAF_PEER(paf);
 
 	vec = &pkt->arr.entries[BGP_ATTR_VEC_NH];
 
 	if (!CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_UPDATED))
-		return s;
+		return stream_ref(s);
 
 	uint8_t nhlen;
 	afi_t nhafi;
@@ -384,7 +394,6 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				EC_BGP_INVALID_NEXTHOP_LENGTH,
 				"%s: %s: invalid MP nexthop length (AFI IP): %u",
 				__func__, peer->host, nhlen);
-			stream_free(s);
 			return NULL;
 		}
 
@@ -433,8 +442,10 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 			nh_modified = 1;
 		}
 
-		if (nh_modified) /* allow for VPN RD */
+		if (nh_modified) { /* allow for VPN RD */
+			s = stream_dup(pkt->buffer);
 			stream_put_in_addr_at(s, offset_nh, mod_v4nh);
+		}
 
 		if (bgp_debug_update(peer, NULL, NULL, 0))
 			zlog_debug("u%" PRIu64 ":s%" PRIu64
@@ -490,7 +501,6 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				EC_BGP_INVALID_NEXTHOP_LENGTH,
 				"%s: %s: invalid MP nexthop length (AFI IP6): %u",
 				__func__, peer->host, nhlen);
-			stream_free(s);
 			return NULL;
 		}
 
@@ -556,8 +566,10 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 		 */
 		if (ll_nexthop_only) {
 			mod_v6nhl = &peer->nexthop.v6_local;
+			s = stream_dup(pkt->buffer);
 			stream_put_in6_addr_at(s, offset_nhlocal, mod_v6nhl);
-		} else {
+		} else if (gnh_modified || lnh_modified) {
+			s = stream_dup(pkt->buffer);
 			if (gnh_modified)
 				stream_put_in6_addr_at(s, offset_nhglobal, mod_v6nhg);
 			if (lnh_modified)
@@ -605,8 +617,10 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 			nh_modified = 1;
 		}
 
-		if (nh_modified)
+		if (nh_modified) {
+			s = stream_dup(pkt->buffer);
 			stream_put_in_addr_at(s, vec->offset + 1, mod_v4nh);
+		}
 
 		if (bgp_debug_update(peer, NULL, NULL, 0))
 			zlog_debug("u%" PRIu64 ":s%" PRIu64
@@ -614,6 +628,10 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				   PAF_SUBGRP(paf)->update_group->id,
 				   PAF_SUBGRP(paf)->id, peer->host, mod_v4nh);
 	}
+
+	/* Nothing in the packet had to change for this peer, share it */
+	if (s == pkt->buffer)
+		stream_ref(s);
 
 	return s;
 }
