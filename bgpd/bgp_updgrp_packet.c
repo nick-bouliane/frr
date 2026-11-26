@@ -429,13 +429,11 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 		} else if (v4nh.s_addr == INADDR_ANY) {
 			mod_v4nh = &peer->nexthop.v4;
 			nh_modified = 1;
-		} else if (peer->sort == BGP_PEER_EBGP
-			   && (bgp_multiaccess_check_v4(v4nh, peer) == 0)
-			   && !CHECK_FLAG(vec->flags,
-					  BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED)
-			   && !peer_af_flag_check(
-				   peer, paf->afi, paf->safi,
-				   PEER_FLAG_NEXTHOP_UNCHANGED)) {
+		} else if (peer->sort == BGP_PEER_EBGP &&
+			   !CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED) &&
+			   !peer_af_flag_check(peer, paf->afi, paf->safi,
+					       PEER_FLAG_NEXTHOP_UNCHANGED) &&
+			   (bgp_multiaccess_check_v4(v4nh, peer) == 0)) {
 			/* NOTE: not handling case where NH has new AFI
 			 */
 			mod_v4nh = &peer->nexthop.v4;
@@ -524,13 +522,11 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 		} else if (IN6_IS_ADDR_UNSPECIFIED(&v6nhglobal)) {
 			mod_v6nhg = &peer->nexthop.v6_global;
 			gnh_modified = 1;
-		} else if ((peer->sort == BGP_PEER_EBGP)
-			   && (!bgp_multiaccess_check_v6(v6nhglobal, peer))
-			   && !CHECK_FLAG(vec->flags,
-					  BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED)
-			   && !peer_af_flag_check(
-				   peer, paf->afi, paf->safi,
-				   PEER_FLAG_NEXTHOP_UNCHANGED)) {
+		} else if ((peer->sort == BGP_PEER_EBGP) &&
+			   !CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED) &&
+			   !peer_af_flag_check(peer, paf->afi, paf->safi,
+					       PEER_FLAG_NEXTHOP_UNCHANGED) &&
+			   (!bgp_multiaccess_check_v6(v6nhglobal, peer))) {
 			/* NOTE: not handling case where NH has new AFI
 			 */
 			mod_v6nhg = &peer->nexthop.v6_global;
