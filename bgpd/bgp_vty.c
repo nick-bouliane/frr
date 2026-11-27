@@ -13171,6 +13171,9 @@ DEFPY(show_bgp_router,
 	time_t unix_timestamp;
 	bool uj = use_json(argc, argv);
 	json_object *json = NULL;
+	uint32_t total_established = 0;
+	struct listnode *node;
+	struct bgp *bgp;
 
 	if (uj)
 		json = json_object_new_object();
@@ -13227,6 +13230,18 @@ DEFPY(show_bgp_router,
 
 		vty_out(vty, "Number of BGP instances (including default): %d\n",
 			listcount(bm->bgp));
+	}
+
+	/* Sum established peers across all BGP instances */
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp))
+		total_established += bgp->established_peers;
+
+	if (uj) {
+		json_object_int_add(json, "establishedPeersTotal",
+				    total_established);
+	} else {
+		vty_out(vty, "Total established peers: %u\n",
+			total_established);
 	}
 
 	if (uj) {
