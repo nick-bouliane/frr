@@ -81,6 +81,20 @@ extern "C" {
  *
  * Best practice is to use stream_put (<stream *>, NULL, <size>) to zero out
  * any part of a stream which isn't otherwise written to.
+ *
+ * Reference counting:
+ * A stream is created with a single reference, owned by the caller of
+ * stream_new(). stream_ref() takes an additional reference and stream_free()
+ * drops one; the stream is released when the last reference is dropped. The
+ * reference count is atomic, so the holders of a stream may live in different
+ * threads.
+ *
+ * Nothing else in a stream is protected. A stream that has more than one
+ * holder must be treated as read-only by all of them: neither its contents
+ * nor its getp and endp markers may be changed, it may not be resized, and it
+ * may not be placed on a stream_fifo, which links streams through the stream
+ * itself. Holders that need a position within a shared stream have to keep it
+ * themselves and read with the stream_get..._from() functions.
  */
 
 /* Stream buffer. */
@@ -96,6 +110,7 @@ struct stream {
 	size_t endp;	       /* last valid data position */
 	size_t size;	       /* size of data segment */
 	bool allow_expansion;  /* whether stream can be expanded */
+	atomic_uint_fast32_t refcnt; /* number of holders, see above */
 	unsigned char *data;   /* data pointer */
 };
 
@@ -134,6 +149,22 @@ struct stream_fifo {
  */
 extern struct stream *stream_new(size_t);
 extern struct stream *stream_new_expandable(size_t);
+
+/*
+ * Take an additional reference on a stream.
+ *
+ * s
+ *    the stream to share; from now on it must be treated as read-only
+ *
+ * Returns:
+ *    s, for the convenience of the caller
+ */
+extern struct stream *stream_ref(struct stream *s);
+
+/*
+ * Drop a reference on a stream, releasing it if that was the last one.
+ * NULL is accepted and ignored.
+ */
 extern void stream_free(struct stream *s);
 /* Copy 'src' into 'dest', returns 'dest' */
 extern struct stream *stream_copy(struct stream *dest,

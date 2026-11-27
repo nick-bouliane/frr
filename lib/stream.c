@@ -104,6 +104,7 @@ struct stream *stream_new(size_t size)
 	s->next = NULL;
 	s->size = size;
 	s->allow_expansion = false;
+	atomic_init(&s->refcnt, 1);
 	return s;
 }
 
@@ -114,10 +115,19 @@ struct stream *stream_new_expandable(size_t size)
 	return s;
 }
 
-/* Free it now. */
+struct stream *stream_ref(struct stream *s)
+{
+	atomic_fetch_add_explicit(&s->refcnt, 1, memory_order_relaxed);
+	return s;
+}
+
+/* Drop a reference, free the stream if it was the last one. */
 void stream_free(struct stream *s)
 {
 	if (!s)
+		return;
+
+	if (atomic_fetch_sub_explicit(&s->refcnt, 1, memory_order_acq_rel) != 1)
 		return;
 
 	XFREE(MTYPE_STREAM, s->data);

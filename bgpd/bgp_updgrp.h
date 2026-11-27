@@ -109,6 +109,15 @@ struct bpacket {
 	bool fanout_key_valid;
 	uint32_t fanout_partial_key;
 
+	/*
+	 * Copies of buffer that differ in the MED only, for the peers that
+	 * nexthop-fanout sends another MED than the one in buffer. The peers
+	 * that are sent the same MED share one, like the others share buffer.
+	 * See bpacket_med_variant().
+	 */
+#define BPACKET_MED_VARIANTS 2
+	struct stream *med_variant[BPACKET_MED_VARIANTS];
+
 	unsigned int ver;
 };
 

@@ -64,9 +64,15 @@ struct bpacket *bpacket_alloc(void)
 
 void bpacket_free(struct bpacket *pkt)
 {
+	int i;
+
 	if (pkt->buffer)
 		stream_free(pkt->buffer);
 	pkt->buffer = NULL;
+	for (i = 0; i < BPACKET_MED_VARIANTS; i++) {
+		stream_free(pkt->med_variant[i]);
+		pkt->med_variant[i] = NULL;
+	}
 	XFREE(MTYPE_BGP_PACKET, pkt);
 }
 
@@ -332,22 +338,80 @@ void bpacket_queue_show_vty(struct bpacket_queue *q, struct vty *vty)
 	return;
 }
 
+/*
+ * Get the stream of a packet of a subgroup that has the given MED at the
+ * given offset: its buffer, or a copy of its buffer with that MED.
+ *
+ * nexthop-fanout sends each peer one of two MEDs, so a copy is not made for
+ * each peer: it is kept with the packet and returned again for the next peer
+ * that is sent the same MED. The packet owns the stream that is returned. It
+ * may be shared with peers already and must not be written to.
+ */
+static struct stream *bpacket_med_variant(struct bpacket *pkt, size_t offset, uint32_t med)
+{
+	struct stream *s;
+	int i;
+
+	if (stream_getl_from(pkt->buffer, offset) == med)
+		return pkt->buffer;
+
+	for (i = 0; i < BPACKET_MED_VARIANTS; i++) {
+		s = pkt->med_variant[i];
+		if (!s)
+			break;
+		if (stream_getl_from(s, offset) == med)
+			return s;
+	}
+
+	/*
+	 * More values than there is room for, which takes a change of the
+	 * configuration while the packet is queued: give up the first copy.
+	 * The peers it was queued for hold their own references on it.
+	 */
+	if (i == BPACKET_MED_VARIANTS) {
+		i = 0;
+		stream_free(pkt->med_variant[i]);
+	}
+
+	s = stream_dup(pkt->buffer);
+	stream_putl_at(s, offset, med);
+	pkt->med_variant[i] = s;
+
+	return s;
+}
+
+/*
+ * Get the packet to send to a peer out of a packet of its subgroup.
+ *
+ * The packet of the subgroup carries the next hop that the attributes had
+ * when it was built. Most peers are sent that packet as it is, and share its
+ * buffer with the subgroup and with each other. A peer that has to be sent a
+ * next hop of its own gets a private copy that carries it.
+ *
+ * A peer that nexthop-fanout sends another MED than the one in the packet
+ * is sent a copy of the packet with that MED, which it shares with the other
+ * peers that are sent the same MED.
+ *
+ * Either way the caller owns a reference on the stream that is returned, and
+ * may read it only.
+ */
 struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 					 struct peer_af *paf)
 {
-	struct stream *s = NULL;
+	/* what the peer is sent unless its next hop has to be changed */
+	struct stream *base = pkt->buffer;
+	struct stream *s;
 	bpacket_attr_vec *vec;
 	struct peer *peer;
 	struct bgp_filter *filter;
 
-	s = stream_dup(pkt->buffer);
 	peer = PAF_PEER(paf);
 
 	/*
 	 * Per-peer MED rewrite for nexthop-fanout.
 	 * The partial hash key (nexthop only) was pre-computed at packet
-	 * build time.  Finalize with this peer's address and overwrite
-	 * the 4-byte MED value in the packet.
+	 * build time.  Finalize with this peer's address and pick the
+	 * packet that has the resulting 4-byte MED value in it.
 	 */
 	if (pkt->fanout_key_valid) {
 		bpacket_attr_vec *med_vec =
@@ -358,14 +422,15 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				peer->bgp, peer, pkt->fanout_partial_key);
 
 			if (med != UINT32_MAX)
-				stream_putl_at(s, med_vec->offset, med);
+				base = bpacket_med_variant(pkt, med_vec->offset, med);
 		}
 	}
 
+	s = base;
 	vec = &pkt->arr.entries[BGP_ATTR_VEC_NH];
 
 	if (!CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_UPDATED))
-		return s;
+		return stream_ref(s);
 
 	uint8_t nhlen;
 	afi_t nhafi;
@@ -404,7 +469,6 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				EC_BGP_INVALID_NEXTHOP_LENGTH,
 				"%s: %s: invalid MP nexthop length (AFI IP): %u",
 				__func__, peer->host, nhlen);
-			stream_free(s);
 			return NULL;
 		}
 
@@ -440,21 +504,21 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 		} else if (v4nh.s_addr == INADDR_ANY) {
 			mod_v4nh = &peer->nexthop.v4;
 			nh_modified = 1;
-		} else if (peer->sort == BGP_PEER_EBGP
-			   && (bgp_multiaccess_check_v4(v4nh, peer) == 0)
-			   && !CHECK_FLAG(vec->flags,
-					  BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED)
-			   && !peer_af_flag_check(
-				   peer, paf->afi, paf->safi,
-				   PEER_FLAG_NEXTHOP_UNCHANGED)) {
+		} else if (peer->sort == BGP_PEER_EBGP &&
+			   !CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED) &&
+			   !peer_af_flag_check(peer, paf->afi, paf->safi,
+					       PEER_FLAG_NEXTHOP_UNCHANGED) &&
+			   (bgp_multiaccess_check_v4(v4nh, peer) == 0)) {
 			/* NOTE: not handling case where NH has new AFI
 			 */
 			mod_v4nh = &peer->nexthop.v4;
 			nh_modified = 1;
 		}
 
-		if (nh_modified) /* allow for VPN RD */
+		if (nh_modified) { /* allow for VPN RD */
+			s = stream_dup(base);
 			stream_put_in_addr_at(s, offset_nh, mod_v4nh);
+		}
 
 		if (bgp_debug_update(peer, NULL, NULL, 0))
 			zlog_debug("u%" PRIu64 ":s%" PRIu64
@@ -510,7 +574,6 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				EC_BGP_INVALID_NEXTHOP_LENGTH,
 				"%s: %s: invalid MP nexthop length (AFI IP6): %u",
 				__func__, peer->host, nhlen);
-			stream_free(s);
 			return NULL;
 		}
 
@@ -534,13 +597,11 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 		} else if (IN6_IS_ADDR_UNSPECIFIED(&v6nhglobal)) {
 			mod_v6nhg = &peer->nexthop.v6_global;
 			gnh_modified = 1;
-		} else if ((peer->sort == BGP_PEER_EBGP)
-			   && (!bgp_multiaccess_check_v6(v6nhglobal, peer))
-			   && !CHECK_FLAG(vec->flags,
-					  BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED)
-			   && !peer_af_flag_check(
-				   peer, paf->afi, paf->safi,
-				   PEER_FLAG_NEXTHOP_UNCHANGED)) {
+		} else if ((peer->sort == BGP_PEER_EBGP) &&
+			   !CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED) &&
+			   !peer_af_flag_check(peer, paf->afi, paf->safi,
+					       PEER_FLAG_NEXTHOP_UNCHANGED) &&
+			   (!bgp_multiaccess_check_v6(v6nhglobal, peer))) {
 			/* NOTE: not handling case where NH has new AFI
 			 */
 			mod_v6nhg = &peer->nexthop.v6_global;
@@ -576,8 +637,10 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 		 */
 		if (ll_nexthop_only) {
 			mod_v6nhl = &peer->nexthop.v6_local;
+			s = stream_dup(base);
 			stream_put_in6_addr_at(s, offset_nhlocal, mod_v6nhl);
-		} else {
+		} else if (gnh_modified || lnh_modified) {
+			s = stream_dup(base);
 			if (gnh_modified)
 				stream_put_in6_addr_at(s, offset_nhglobal, mod_v6nhg);
 			if (lnh_modified)
@@ -625,8 +688,10 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 			nh_modified = 1;
 		}
 
-		if (nh_modified)
+		if (nh_modified) {
+			s = stream_dup(base);
 			stream_put_in_addr_at(s, vec->offset + 1, mod_v4nh);
+		}
 
 		if (bgp_debug_update(peer, NULL, NULL, 0))
 			zlog_debug("u%" PRIu64 ":s%" PRIu64
@@ -634,6 +699,10 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				   PAF_SUBGRP(paf)->update_group->id,
 				   PAF_SUBGRP(paf)->id, peer->host, mod_v4nh);
 	}
+
+	/* The next hop in the packet did not have to change for this peer, share it */
+	if (s == base)
+		stream_ref(s);
 
 	return s;
 }

@@ -20,6 +20,7 @@
 #include "buffer.h"
 #include "linklist.h"
 #include "stream.h"
+#include "stream_ring.h"
 #include "frrevent.h"
 #include "log.h"
 #include "memory.h"
@@ -14534,11 +14535,7 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 						    PEER_TOTAL_TX(peer));
 
 				atomic_size_t outq_count, inq_count;
-				outq_count =
-					atomic_load_explicit(&peer->connection
-								      ->obuf
-								      ->count,
-							     memory_order_relaxed);
+				outq_count = stream_ring_count(peer->connection->obuf);
 				inq_count =
 					atomic_load_explicit(&peer->connection
 								      ->ibuf
@@ -14718,11 +14715,7 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 						" ");
 
 				atomic_size_t outq_count, inq_count;
-				outq_count =
-					atomic_load_explicit(&peer->connection
-								      ->obuf
-								      ->count,
-							     memory_order_relaxed);
+				outq_count = stream_ring_count(peer->connection->obuf);
 				inq_count =
 					atomic_load_explicit(&peer->connection
 								      ->ibuf
@@ -17873,8 +17866,7 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 
 		/* Packet counts. */
 		atomic_size_t outq_count, inq_count;
-		outq_count = atomic_load_explicit(&p->connection->obuf->count,
-						  memory_order_relaxed);
+		outq_count = stream_ring_count(p->connection->obuf);
 		inq_count = atomic_load_explicit(&p->connection->ibuf->count,
 						 memory_order_relaxed);
 
@@ -17936,8 +17928,7 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 			notify_out, notify_in, update_out, update_in,
 			keepalive_out, keepalive_in, refresh_out, refresh_in,
 			dynamic_cap_out, dynamic_cap_in;
-		outq_count = atomic_load_explicit(&p->connection->obuf->count,
-						  memory_order_relaxed);
+		outq_count = stream_ring_count(p->connection->obuf);
 		inq_count = atomic_load_explicit(&p->connection->ibuf->count,
 						 memory_order_relaxed);
 		open_out = atomic_load_explicit(&p->open_out,

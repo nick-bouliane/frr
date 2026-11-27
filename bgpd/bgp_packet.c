@@ -10,6 +10,7 @@
 
 #include "frrevent.h"
 #include "stream.h"
+#include "stream_ring.h"
 #include "network.h"
 #include "prefix.h"
 #include "command.h"
@@ -119,11 +120,11 @@ static void bgp_packet_add(struct peer_connection *connection, struct stream *s)
 		 * now, otherwise if we write another packet immediately
 		 * after it'll get confused
 		 */
-		if (!stream_fifo_count_safe(connection->obuf))
+		if (!stream_ring_count(connection->obuf))
 			atomic_store_explicit(&connection->last_sendq_ok, monotime(NULL),
 					      memory_order_relaxed);
 
-		stream_fifo_push(connection->obuf, s);
+		stream_ring_push(connection->obuf, s);
 	}
 
 	delta = monotime(NULL) -
@@ -475,7 +476,7 @@ void bgp_generate_updgrp_packets(struct event *event)
 	 * let's stop adding to the outq if we are
 	 * already at the limit.
 	 */
-	if (connection->obuf->count >= bm->outq_limit) {
+	if (stream_ring_count(connection->obuf) >= bm->outq_limit) {
 		bgp_write_proceed_actions(connection);
 		UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 		return;
@@ -615,7 +616,8 @@ void bgp_generate_updgrp_packets(struct event *event)
 			bgp_packet_add(connection, s);
 			bpacket_queue_advance_peer(paf);
 		}
-	} while (s && (++generated < wpq) && (connection->obuf->count <= bm->outq_limit) &&
+	} while (s && (++generated < wpq) &&
+		 (stream_ring_count(connection->obuf) <= bm->outq_limit) &&
 		 !event_should_yield(event));
 
 	if (generated)
@@ -733,7 +735,7 @@ void bgp_open_send(struct peer_connection *connection)
  * Writes NOTIFICATION message directly to a peer socket without waiting for
  * the I/O thread.
  *
- * There must be exactly one stream on the connection->obuf FIFO, and the
+ * There must be exactly one stream on the connection->obuf queue, and the
  * data within this stream must match the format of a BGP NOTIFICATION message.
  * Transmission is best-effort.
  *
@@ -749,7 +751,7 @@ static void bgp_write_notify(struct peer_connection *connection)
 	struct stream *s;
 
 	/* There should be at least one packet. */
-	s = stream_fifo_pop(connection->obuf);
+	s = stream_ring_pop(connection->obuf);
 
 	if (!s)
 		return;
@@ -982,7 +984,7 @@ static void bgp_notify_send_internal(struct peer_connection *connection,
 	bgp_packet_set_size(s);
 
 	/* wipe output buffer */
-	stream_fifo_clean(connection->obuf);
+	stream_ring_clean(connection->obuf);
 
 	/*
 	 * If possible, store last packet for debugging purposes. This check is
@@ -1066,7 +1068,7 @@ static void bgp_notify_send_internal(struct peer_connection *connection,
 		peer_set_last_reset(peer, PEER_DOWN_NOTIFY_SEND);
 
 	/* Add packet to peer's output queue */
-	stream_fifo_push(connection->obuf, s);
+	stream_ring_push(connection->obuf, s);
 
 	/* If Graceful-Restart N-bit (Notification) is exchanged,
 	 * and it's not a Hard Reset, let's retain the routes.
