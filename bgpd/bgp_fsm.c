@@ -2270,8 +2270,10 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	frr_with_mutex (&connection->io_mtx) {
 		if (connection->ibuf)
 			stream_fifo_clean(connection->ibuf);
-		if (connection->obuf)
+		if (connection->obuf) {
+			bgp_outq_full_discard(connection);
 			stream_ring_clean(connection->obuf);
+		}
 
 		if (connection->ibuf_work)
 			ringbuf_wipe(connection->ibuf_work);

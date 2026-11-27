@@ -147,6 +147,7 @@ FRR_NORETURN void sigint(void)
 	peer_connection_fifo_fini(&bm->connection_fifo);
 	event_cancel(&bm->e_process_packet);
 	pthread_mutex_destroy(&bm->peer_connection_mtx);
+	pthread_mutex_destroy(&bm->outq_full_mtx);
 
 	exit(0);
 }

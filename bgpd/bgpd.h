@@ -122,6 +122,42 @@ extern struct frr_pthread *bgp_pth_ka;
 /* FIFO list for peer connections */
 PREDECL_LIST(peer_connection_fifo);
 
+/*
+ * How often and for how long an output queue was full, that is, held as many
+ * packets as "bgp output-queue-limit" allows or more. No UPDATE is generated
+ * for a peer whose output queue is full, and the peers of its update subgroup
+ * that are ahead of it may have to wait for it.
+ *
+ * Times are in microseconds, and "last" is on the monotonic clock.
+ */
+struct bgp_outq_full_stats {
+	/* times the queue became full; see bgp_outq_full_update() */
+	uint32_t count;
+	/* time the queue was full, without the time it is full for now */
+	uint64_t total_usec;
+	/* longest time the queue was full for one of the times in count */
+	uint64_t longest_usec;
+	/* when the queue was last full, 0 if it never was */
+	int64_t last;
+};
+
+/*
+ * The above for all peers together, and how many peers it is about. Peers
+ * that were deleted, as dynamic neighbors are when their session goes down,
+ * remain accounted for here.
+ */
+struct bgp_outq_full_summary {
+	struct bgp_outq_full_stats stats;
+
+	/* peers whose output queue is full now */
+	uint32_t peers;
+	/* highest value of the above, and when it was reached */
+	uint32_t peers_peak;
+	int64_t peers_peak_time;
+	/* peers whose output queue was full at least once */
+	uint32_t peers_ever;
+};
+
 /* BGP master for system wide configurations and variables.  */
 struct bgp_master {
 	/* BGP instance list.  */
@@ -233,6 +269,13 @@ struct bgp_master {
 #define BM_DEFAULT_Q_LIMIT 10000
 	uint32_t inq_limit;
 	uint32_t outq_limit;
+
+	/*
+	 * Output queues at outq_limit, see bgp_outq_full_update(). The main
+	 * thread and the I/O thread both write it, with outq_full_mtx held.
+	 */
+	struct bgp_outq_full_summary outq_full;
+	pthread_mutex_t outq_full_mtx;
 
 	struct event *t_bgp_sync_label_manager;
 	struct event *t_bgp_start_label_manager;
@@ -1567,6 +1610,20 @@ struct peer_connection {
 	 * last_sendq_warn is only for ratelimiting log warning messages.
 	 */
 	time_t last_sendq_warn;
+
+	/*
+	 * Accounting of the time obuf is full, see bgp_outq_full_update().
+	 * Guarded by io_mtx.
+	 *
+	 * outq_full_since is when obuf became full, on the monotonic clock in
+	 * microseconds, and 0 when obuf is not full. The other two are about
+	 * the time that is being counted as one time full in the statistics
+	 * of the peer: whether there is one, and how long obuf was full in
+	 * it before outq_full_since.
+	 */
+	int64_t outq_full_since;
+	uint64_t outq_full_run_usec;
+	bool outq_full_run;
 };
 
 /* Declare the FIFO list implementation */
@@ -2068,6 +2125,12 @@ struct peer {
 	_Atomic uint32_t refresh_out;     /* Route Refresh output count */
 	_Atomic uint32_t dynamic_cap_in;  /* Dynamic Capability input count.  */
 	_Atomic uint32_t dynamic_cap_out; /* Dynamic Capability output count. */
+
+	/*
+	 * Output queue of the peer at "bgp output-queue-limit". Guarded by
+	 * the io_mtx of the connection of the peer.
+	 */
+	struct bgp_outq_full_stats outq_full;
 
 	uint32_t stat_pfx_filter;
 	uint32_t stat_pfx_aspath_loop;

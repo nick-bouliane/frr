@@ -74,8 +74,10 @@ void bgp_writes_off(struct peer_connection *connection)
 
 	/* Clear out the write queue */
 	frr_with_mutex (&connection->io_mtx) {
-		if (connection->obuf != NULL)
+		if (connection->obuf != NULL) {
+			bgp_outq_full_discard(connection);
 			stream_ring_clean(connection->obuf);
+		}
 	}
 
 	event_cancel_async(fpt->master, &connection->t_write, NULL);
@@ -143,6 +145,7 @@ static void bgp_process_writes(struct event *event)
 	frr_with_mutex (&connection->io_mtx) {
 		status = bgp_write(connection);
 		reschedule = (stream_ring_count(connection->obuf) != 0);
+		bgp_outq_full_update(connection, stream_ring_count(connection->obuf));
 
 		/* problem */
 		if (CHECK_FLAG(status, BGP_IO_FATAL_ERR)) {

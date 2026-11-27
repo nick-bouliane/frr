@@ -1264,6 +1264,9 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 	 * doppelganger
 	 */
 	if (sort == clear_all) {
+		if (stype == BGP_CLEAR_MESSAGE_STATS)
+			bgp_outq_full_summary_reset();
+
 		if (afi_safi_unspec)
 			bgp_clearing_batch_begin(bgp);
 		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
@@ -13191,6 +13194,62 @@ DEFPY (show_bgp_vrfs,
 	return CMD_SUCCESS;
 }
 
+/* Output queues that are or were at "bgp output-queue-limit", all peers together */
+static void bgp_show_outq_full_summary(struct vty *vty, json_object *json)
+{
+	struct bgp_outq_full_summary all;
+	int64_t now = bgp_outq_full_now();
+	uint32_t peers, peak, ever, count;
+	uint64_t total, longest;
+	int64_t peak_time, last;
+
+	frr_with_mutex (&bm->outq_full_mtx) {
+		all = bm->outq_full;
+	}
+
+	peers = all.peers;
+	peak = all.peers_peak;
+	peak_time = all.peers_peak_time;
+	ever = all.peers_ever;
+	count = all.stats.count;
+	total = all.stats.total_usec;
+	longest = all.stats.longest_usec;
+	last = all.stats.last;
+
+	if (json) {
+		json_object_int_add(json, "bgpOutputQueueFullPeers", peers);
+		json_object_int_add(json, "bgpOutputQueueFullPeersPeak", peak);
+		if (peak)
+			json_object_int_add(json, "bgpOutputQueueFullPeersPeakTimerMsecs",
+					    (now - peak_time) / 1000);
+		json_object_int_add(json, "bgpOutputQueueFullPeersEver", ever);
+		json_object_int_add(json, "bgpOutputQueueFullCount", count);
+		json_object_int_add(json, "bgpOutputQueueFullTotalMsecs", total / 1000);
+		json_object_int_add(json, "bgpOutputQueueFullLongestMsecs", longest / 1000);
+		if (last)
+			json_object_int_add(json, "bgpOutputQueueFullLastTimerMsecs",
+					    (now - last) / 1000);
+		return;
+	}
+
+	vty_out(vty, "BGP Output Queue Full:\n");
+	vty_out(vty, "  Peers at the limit now: %u\n", peers);
+	vty_out(vty, "  Most peers at the limit at once: %u", peak);
+	if (peak)
+		vty_out(vty, " (%" PRId64 ".%03" PRId64 " seconds ago)",
+			(now - peak_time) / 1000000, (now - peak_time) / 1000 % 1000);
+	vty_out(vty, "\n");
+	vty_out(vty, "  Peers that were at the limit: %u\n", ever);
+	vty_out(vty, "  Times a peer got to the limit: %u\n", count);
+	vty_out(vty,
+		"  Time at the limit: %" PRIu64 ".%03" PRIu64 " seconds in total, %" PRIu64
+		".%03" PRIu64 " seconds longest\n",
+		total / 1000000, total / 1000 % 1000, longest / 1000000, longest / 1000 % 1000);
+	if (last)
+		vty_out(vty, "  Last at the limit: %" PRId64 ".%03" PRId64 " seconds ago\n",
+			(now - last) / 1000000, (now - last) / 1000 % 1000);
+}
+
 DEFPY(show_bgp_router,
       show_bgp_router_cmd,
       "show bgp router [json]",
@@ -13286,6 +13345,7 @@ DEFPY(show_bgp_router,
 	if (uj) {
 		json_object_int_add(json, "bgpInputQueueLimit", bm->inq_limit);
 		json_object_int_add(json, "bgpOutputQueueLimit", bm->outq_limit);
+		bgp_show_outq_full_summary(vty, json);
 		json_object_int_add(json, "zebraAnnounceCount",
 				    zebra_announce_count(&bm->zebra_announce_head));
 		json_object_int_add(json, "zebraAnnounceEarlyCount",
@@ -13302,6 +13362,7 @@ DEFPY(show_bgp_router,
 	} else {
 		vty_out(vty, "BGP Input Queue Limit: %d\n", bm->inq_limit);
 		vty_out(vty, "BGP Output Queue Limit: %d\n", bm->outq_limit);
+		bgp_show_outq_full_summary(vty, NULL);
 		vty_out(vty, "Zebra announce queue (priority): %zu\n",
 			zebra_announce_count(&bm->zebra_announce_early_head));
 		vty_out(vty, "Zebra announce queue (normal): %zu\n",
@@ -16478,6 +16539,67 @@ static void bgp_show_peer_gr_info(struct vty *vty, struct peer *p, bool use_json
 	bgp_show_peer_gr_extra_info(vty, p, use_json, json_neigh);
 }
 
+/* How often and for how long the output queue of a peer was at its limit */
+static void bgp_show_peer_outq_full(struct vty *vty, struct peer *p, json_object *json)
+{
+	struct peer_connection *connection = p->connection;
+	struct bgp_outq_full_stats stats;
+	int64_t now = bgp_outq_full_now();
+	uint64_t current = 0;
+	uint64_t run, total, longest;
+	int64_t since, last;
+	uint32_t count;
+
+	frr_with_mutex (&connection->io_mtx) {
+		stats = p->outq_full;
+		since = connection->outq_full_since;
+		run = connection->outq_full_run_usec;
+	}
+
+	count = stats.count;
+	total = stats.total_usec;
+	longest = stats.longest_usec;
+	last = stats.last;
+
+	/* The time that the queue is full for now is not in the statistics yet */
+	if (since) {
+		current = now > since ? now - since : 0;
+		run += current;
+		total += current;
+		if (run > longest)
+			longest = run;
+	}
+
+	if (json) {
+		json_object_boolean_add(json, "outqFull", !!since);
+		if (since)
+			json_object_int_add(json, "outqFullTimerMsecs", current / 1000);
+		json_object_int_add(json, "outqFullCount", count);
+		json_object_int_add(json, "outqFullTotalMsecs", total / 1000);
+		json_object_int_add(json, "outqFullLongestMsecs", longest / 1000);
+		if (!since && last)
+			json_object_int_add(json, "outqFullLastTimerMsecs", (now - last) / 1000);
+		return;
+	}
+
+	if (since)
+		vty_out(vty, "    Outq is full, for %" PRIu64 ".%03" PRIu64 " seconds\n",
+			current / 1000000, current / 1000 % 1000);
+
+	if (!count)
+		return;
+
+	vty_out(vty,
+		"    Outq was full %u times, %" PRIu64 ".%03" PRIu64 " seconds in total, %" PRIu64
+		".%03" PRIu64 " seconds longest",
+		count, total / 1000000, total / 1000 % 1000, longest / 1000000,
+		longest / 1000 % 1000);
+	if (!since && last)
+		vty_out(vty, ", last %" PRId64 ".%03" PRId64 " seconds ago", (now - last) / 1000000,
+			(now - last) / 1000 % 1000);
+	vty_out(vty, "\n");
+}
+
 static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bool use_json,
 			  json_object *json)
 {
@@ -17874,6 +17996,7 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 				    (unsigned long)inq_count);
 		json_object_int_add(json_stat, "depthOutq",
 				    (unsigned long)outq_count);
+		bgp_show_peer_outq_full(vty, p, json_stat);
 		json_object_int_add(json_stat, "opensSent",
 				    atomic_load_explicit(&p->open_out,
 							 memory_order_relaxed));
@@ -17960,6 +18083,7 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 		vty_out(vty, "  Message statistics:\n");
 		vty_out(vty, "    Inq depth is %zu\n", inq_count);
 		vty_out(vty, "    Outq depth is %zu\n", outq_count);
+		bgp_show_peer_outq_full(vty, p, NULL);
 		vty_out(vty, "                         Sent       Rcvd\n");
 		vty_out(vty, "    Opens:         %10zu %10zu\n", open_out,
 			open_in);

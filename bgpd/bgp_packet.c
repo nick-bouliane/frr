@@ -104,6 +104,152 @@ void bgp_packet_set_size(struct stream *s)
 	stream_putw_at(s, BGP_MARKER_SIZE, cp);
 }
 
+/* Now, on the monotonic clock and in microseconds */
+int64_t bgp_outq_full_now(void)
+{
+	struct timeval tv;
+
+	monotime(&tv);
+
+	return (int64_t)tv.tv_sec * 1000000LL + tv.tv_usec;
+}
+
+/*
+ * Account for the time that the output queue of a connection is full, given
+ * the number of packets that it holds. To be called with io_mtx held when
+ * packets were added to the queue or taken from it, by either thread.
+ *
+ * The queue is full while it holds at least "bgp output-queue-limit" packets,
+ * and the time that it does is what is added up. A queue that is kept full is
+ * at the limit, a little under it when packets were written and at it again
+ * when it was filled up, many times a second. That is counted as one time
+ * full, and so is all of the time that the queue is full until it is down to
+ * half of the limit: what is counted is how often the peer fell behind, and
+ * the longest time full is the one of the time it fell behind the most.
+ *
+ * This does nothing but compare for a queue that is not near its limit, and
+ * does not use the peer of a connection that has only just been accepted.
+ */
+void bgp_outq_full_update(struct peer_connection *connection, size_t count)
+{
+	struct bgp_outq_full_summary *all = &bm->outq_full;
+	struct bgp_outq_full_stats *stats;
+	uint32_t limit = bm->outq_limit;
+	bool run = false, first = false;
+	uint64_t usec, run_usec;
+	int64_t now;
+
+	if (count >= limit) {
+		if (connection->outq_full_since)
+			return;
+
+		now = bgp_outq_full_now();
+		connection->outq_full_since = now;
+
+		if (!connection->outq_full_run) {
+			stats = &connection->peer->outq_full;
+			first = !stats->count;
+			stats->count++;
+			connection->outq_full_run = true;
+			run = true;
+		}
+
+		frr_with_mutex (&bm->outq_full_mtx) {
+			all->peers++;
+			if (all->peers > all->peers_peak) {
+				all->peers_peak = all->peers;
+				all->peers_peak_time = now;
+			}
+			if (run)
+				all->stats.count++;
+			if (first)
+				all->peers_ever++;
+		}
+
+		return;
+	}
+
+	if (connection->outq_full_since) {
+		now = bgp_outq_full_now();
+		usec = now > connection->outq_full_since ? now - connection->outq_full_since : 0;
+		connection->outq_full_since = 0;
+		connection->outq_full_run_usec += usec;
+		run_usec = connection->outq_full_run_usec;
+
+		stats = &connection->peer->outq_full;
+		stats->total_usec += usec;
+		stats->last = now;
+		if (run_usec > stats->longest_usec)
+			stats->longest_usec = run_usec;
+
+		frr_with_mutex (&bm->outq_full_mtx) {
+			all->peers--;
+			all->stats.total_usec += usec;
+			all->stats.last = now;
+			if (run_usec > all->stats.longest_usec)
+				all->stats.longest_usec = run_usec;
+		}
+	}
+
+	if (connection->outq_full_run && count <= limit / 2) {
+		connection->outq_full_run = false;
+		connection->outq_full_run_usec = 0;
+	}
+}
+
+/*
+ * The packets in the output queue of a connection are about to be dropped,
+ * which is what happens when its session ends. To be called with io_mtx held.
+ *
+ * A session that ends with an output queue that is full, or that was and has
+ * not drained since, is likely to be one that ended because the peer did not
+ * take what it was sent, and a peer that is deleted with its session takes
+ * its statistics with it, so leave a trace.
+ */
+void bgp_outq_full_discard(struct peer_connection *connection)
+{
+	int64_t since = connection->outq_full_since;
+	uint64_t usec;
+	int64_t now;
+
+	if (connection->outq_full_run) {
+		usec = connection->outq_full_run_usec;
+		if (since) {
+			now = bgp_outq_full_now();
+			if (now > since)
+				usec += now - since;
+		}
+		zlog_info("%pBP: output queue dropped, it was full for %" PRIu64 " ms",
+			  connection->peer, usec / 1000);
+	}
+
+	bgp_outq_full_update(connection, 0);
+}
+
+/* Reset the statistics of a peer */
+void bgp_outq_full_peer_reset(struct peer *peer)
+{
+	frr_with_mutex (&peer->connection->io_mtx) {
+		memset(&peer->outq_full, 0, sizeof(peer->outq_full));
+	}
+}
+
+/*
+ * Reset the statistics of all peers together. The number of output queues that
+ * are full now is not a statistic, and the most there were is that from now on.
+ */
+void bgp_outq_full_summary_reset(void)
+{
+	struct bgp_outq_full_summary *all = &bm->outq_full;
+
+	frr_with_mutex (&bm->outq_full_mtx) {
+		memset(&all->stats, 0, sizeof(all->stats));
+		all->peers_ever = 0;
+		all->peers_peak = all->peers;
+		all->peers_peak_time = bgp_outq_full_now();
+	}
+}
+
 /*
  * Push a packet onto the beginning of the peer's output queue.
  * This function acquires the peer's write mutex before proceeding.
@@ -125,6 +271,7 @@ static void bgp_packet_add(struct peer_connection *connection, struct stream *s)
 					      memory_order_relaxed);
 
 		stream_ring_push(connection->obuf, s);
+		bgp_outq_full_update(connection, stream_ring_count(connection->obuf));
 	}
 
 	delta = monotime(NULL) -
@@ -984,6 +1131,7 @@ static void bgp_notify_send_internal(struct peer_connection *connection,
 	bgp_packet_set_size(s);
 
 	/* wipe output buffer */
+	bgp_outq_full_discard(connection);
 	stream_ring_clean(connection->obuf);
 
 	/*

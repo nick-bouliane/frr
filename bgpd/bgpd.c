@@ -1323,6 +1323,7 @@ void bgp_peer_connection_buffers_free(struct peer_connection *connection)
 		}
 
 		if (connection->obuf) {
+			bgp_outq_full_update(connection, 0);
 			stream_ring_free(connection->obuf);
 			connection->obuf = NULL;
 		}
@@ -9022,6 +9023,7 @@ static void peer_reset_message_stats(struct peer *peer)
 				      memory_order_relaxed);
 		atomic_store_explicit(&peer->dynamic_cap_out, 0,
 				      memory_order_relaxed);
+		bgp_outq_full_peer_reset(peer);
 	}
 }
 
@@ -9208,6 +9210,7 @@ void bgp_master_init(struct event_loop *master, const int buffer_size,
 	/* Initialize the peer connection FIFO list */
 	peer_connection_fifo_init(&bm->connection_fifo);
 	pthread_mutex_init(&bm->peer_connection_mtx, NULL);
+	pthread_mutex_init(&bm->outq_full_mtx, NULL);
 
 	zebra_announce_init(&bm->zebra_announce_head);
 	zebra_announce_init(&bm->zebra_announce_early_head);

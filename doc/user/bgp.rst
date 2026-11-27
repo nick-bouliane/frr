@@ -4885,6 +4885,29 @@ The following command is available in ``config`` mode as well as in the
    Set the BGP Output Queue limit for all peers when messaging parsing. Increase
    this only if you have the memory to handle large queues of messages at once.
 
+   No UPDATE is generated for a peer while its output queue holds this many
+   messages or more, and the peers of its update subgroup that are ahead of it
+   may have to wait for it. *bgpd* keeps track of the output queues that are
+   at the limit. For each peer, :clicmd:`show bgp neighbors` has under
+   ``Message statistics`` whether its output queue is at the limit and since
+   when, how many times it was, for how long in total, the longest time and
+   when it last was. A queue that is kept at the limit by a peer that is
+   slower than *bgpd* is counted as one time for as long as it does not drain
+   to half of the limit. For all peers together, :clicmd:`show bgp router` has
+   the number of peers that are at the limit now, the most that were at once,
+   the number of peers that were at least once, and the times and time of all
+   of them, which includes the peers that do not exist anymore, as is the case
+   of a dynamic neighbor whose session went down.
+
+   Many peers that are at the limit at the same time are peers that *bgpd*
+   generates UPDATEs for faster than a peer can take them, which is expected
+   when there is a lot to send. A few peers that are at the limit often or for
+   long, when the others are not, are peers that are slow.
+
+   The statistics are reset with ``clear bgp * message-stats``, or for one
+   peer with ``clear bgp PEER message-stats``. A session that ends while its
+   output queue is at the limit is logged.
+
 .. clicmd:: bgp show-worker-limit (1-64)
 
    Set the maximum number of forked show command workers running at the
