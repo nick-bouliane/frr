@@ -366,7 +366,7 @@ static uint16_t bgp_write(struct peer_connection *connection)
 	count = iovsz = 0;
 	while (count < wpkt_quanta_old && iovsz < array_size(iov) && s) {
 		ostreams[iovsz] = s;
-		iov[iovsz].iov_base = stream_pnt(s);
+		iov[iovsz].iov_base = STREAM_DATA(s) + s->getp;
 		iov[iovsz].iov_len = STREAM_READABLE(s);
 		writenum += STREAM_READABLE(s);
 		s = s->next;
@@ -413,7 +413,7 @@ static uint16_t bgp_write(struct peer_connection *connection)
 				sizeof(iov[0]) * iovsz);
 			streams = &streams[msg_written];
 			stream_forward_getp(streams[0], num);
-			iov[0].iov_base = stream_pnt(streams[0]);
+			iov[0].iov_base = STREAM_DATA(streams[0]) + streams[0]->getp;
 			iov[0].iov_len = STREAM_READABLE(streams[0]);
 
 			writenum -= num;
