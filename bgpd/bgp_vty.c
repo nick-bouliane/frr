@@ -15378,6 +15378,27 @@ static void bgp_show_neighbor_graceful_restart_local_mode(struct vty *vty,
 		vty_out(vty, "    Local GR Mode: %s\n", mode);
 }
 
+/*
+ * Show when an End-of-RIB marker was sent to or received from a peer.
+ * eor_time is the monotonic time that the peer keeps of it.  json_epoch and
+ * json_secs name the values in the JSON output, text starts the line of the
+ * plain output.
+ */
+static void bgp_show_peer_eor_time(struct vty *vty, struct peer *peer, time_t eor_time,
+				   json_object *json, const char *json_epoch,
+				   const char *json_secs, const char *text)
+{
+	time_t since = monotime(NULL) - eor_time;
+
+	if (json) {
+		json_object_int_add(json, json_epoch, time(NULL) - since);
+		json_object_int_add(json, json_secs, eor_time - peer->uptime);
+	} else {
+		vty_out(vty, "      %s after established(sec): %lld\n", text,
+			(long long)(eor_time - peer->uptime));
+	}
+}
+
 static void bgp_show_peer_gr_info_afi_safi(struct vty *vty, struct peer *peer, bool use_json,
 					   json_object *json)
 {
@@ -15448,6 +15469,11 @@ static void bgp_show_peer_gr_info_afi_safi(struct vty *vty, struct peer *peer, b
 
 				PRINT_EOR(eor_flag);
 			}
+
+			bgp_show_peer_eor_time(vty, peer, peer->eor_stime[afi][safi],
+					       json_endofrib_status, "endOfRibSendEpoch",
+					       "endOfRibSendAfterEstablishedSecs",
+					       "End-of-RIB sent");
 		} else {
 			if (json) {
 				json_object_boolean_false_add(
@@ -15473,6 +15499,11 @@ static void bgp_show_peer_gr_info_afi_safi(struct vty *vty, struct peer *peer, b
 					json_endofrib_status, "endOfRibRecv");
 			else
 				vty_out(vty, "Yes\n");
+
+			bgp_show_peer_eor_time(vty, peer, peer->eor_rtime[afi][safi],
+					       json_endofrib_status, "endOfRibRecvEpoch",
+					       "endOfRibRecvAfterEstablishedSecs",
+					       "End-of-RIB received");
 		} else {
 			if (json)
 				json_object_boolean_false_add(

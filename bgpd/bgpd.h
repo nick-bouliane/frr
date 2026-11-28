@@ -1956,6 +1956,8 @@ struct peer {
 	uint8_t nsf[AFI_MAX][SAFI_MAX];
 	/* EOR Send time */
 	time_t eor_stime[AFI_MAX][SAFI_MAX];
+	/* EOR Receive time */
+	time_t eor_rtime[AFI_MAX][SAFI_MAX];
 	/* Last update packet sent time */
 	time_t pkt_stime[AFI_MAX][SAFI_MAX];
 

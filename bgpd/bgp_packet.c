@@ -2493,6 +2493,9 @@ static void bgp_update_receive_eor(struct peer_connection *connection, afi_t afi
 	if (!CHECK_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EOR_RECEIVED)) {
 		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EOR_RECEIVED);
 
+		/* Update EOR receive time */
+		peer->eor_rtime[afi][safi] = monotime(NULL);
+
 		/* update-delay related processing */
 		bgp_update_explicit_eors(connection);
 
