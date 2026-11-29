@@ -1306,6 +1306,12 @@ static void update_subgroup_remove_peer_internal(struct update_subgroup *subgrp,
 	paf->subgroup = NULL;
 	subgrp->peer_count--;
 
+	/*
+	 * The packets that only this peer had left to send are gone from the
+	 * queue: the other peers may be able to build packets again.
+	 */
+	subgroup_packet_queue_shrunk(subgrp);
+
 	if (BGP_DEBUG(update_groups, UPDATE_GROUPS))
 		zlog_debug("peer %s deleted from subgroup s%"
 			   PRIu64 " peer cnt %d",
@@ -2337,6 +2343,9 @@ void subgroup_trigger_write(struct update_subgroup *subgrp)
 					     connection, 0,
 					     &connection->t_generate_updgrp_packets);
 	}
+
+	/* Nobody is left waiting for room in the packet queue. */
+	UNSET_FLAG(subgrp->sflags, SUBGRP_STATUS_PKTQ_PAUSED);
 }
 
 int update_group_clear_update_dbg(struct update_group *updgrp, void *arg)

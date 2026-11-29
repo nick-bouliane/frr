@@ -269,10 +269,50 @@ void bpacket_queue_advance_peer(struct peer_af *paf)
 		return;
 
 	/*
-	 * Deleted one or more packets. Check if we can now merge this
-	 * peer's subgroup into another subgroup.
+	 * Deleted one or more packets. Peers that were waiting for room in
+	 * the queue may be able to build packets again.
+	 */
+	subgroup_packet_queue_shrunk(paf->subgroup);
+
+	/*
+	 * Check if we can now merge this peer's subgroup into another
+	 * subgroup.
 	 */
 	update_subgroup_check_merge(paf->subgroup, "advanced peer in queue");
+}
+
+/*
+ * subgroup_packet_queue_resume
+ *
+ * Peers that have sent everything that is in the packet queue of their
+ * subgroup, and that find the queue full while there is more to build, stop
+ * asking for packets (see bgp_write_proceed_actions()). Schedule them again.
+ *
+ * This must be done when a packet is added to the queue. The packet takes
+ * the place of the sentinel those peers are at, so they have something to
+ * send, and nothing is removed from the queue until they have sent it.
+ */
+void subgroup_packet_queue_resume(struct update_subgroup *subgrp)
+{
+	if (CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_PKTQ_PAUSED))
+		subgroup_trigger_write(subgrp);
+}
+
+/*
+ * subgroup_packet_queue_shrunk
+ *
+ * Packets were removed from the packet queue of a subgroup. Schedule the
+ * peers that wait for room in it, see subgroup_packet_queue_resume(), once
+ * the queue is down to half of its limit: they then have a number of packets
+ * to build and to send, instead of one for each packet that the slowest peer
+ * of the subgroup takes.
+ */
+void subgroup_packet_queue_shrunk(struct update_subgroup *subgrp)
+{
+	struct bpacket_queue *q = SUBGRP_PKTQ(subgrp);
+
+	if (q->curr_count <= SUBGRP_INST(subgrp)->default_subgroup_pkt_queue_max / 2)
+		subgroup_packet_queue_resume(subgrp);
 }
 
 /*
@@ -1070,6 +1110,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 				pkt->fanout_partial_key = pkey;
 			}
 		}
+		subgroup_packet_queue_resume(subgrp);
 		stream_reset(s);
 		stream_reset(snlri);
 		return pkt;
@@ -1297,6 +1338,7 @@ struct bpacket *subgroup_withdraw_packet(struct update_subgroup *subgrp)
 
 		pkt = bpacket_queue_add(SUBGRP_PKTQ(subgrp), stream_dup(s),
 					NULL);
+		subgroup_packet_queue_resume(subgrp);
 		stream_reset(s);
 		return pkt;
 	}
