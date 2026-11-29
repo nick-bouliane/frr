@@ -160,8 +160,10 @@ void bgp_outq_full_update(struct peer_connection *connection, size_t count)
 				all->peers_peak = all->peers;
 				all->peers_peak_time = now;
 			}
-			if (run)
+			if (run) {
 				all->stats.count++;
+				all->runs++;
+			}
 			if (first)
 				all->peers_ever++;
 		}
@@ -194,7 +196,40 @@ void bgp_outq_full_update(struct peer_connection *connection, size_t count)
 	if (connection->outq_full_run && count <= limit / 2) {
 		connection->outq_full_run = false;
 		connection->outq_full_run_usec = 0;
+
+		frr_with_mutex (&bm->outq_full_mtx) {
+			all->runs--;
+		}
 	}
+}
+
+/*
+ * How long the output queue of a connection has been full, in microseconds,
+ * for the time that is being counted as one time full: the queue is full, or
+ * it was and has not drained to half of its limit since. 0 if there is no
+ * such time, which is the case of a peer that takes what it is sent.
+ */
+uint64_t bgp_outq_full_run(struct peer_connection *connection)
+{
+	uint64_t usec = 0;
+	int64_t now;
+
+	frr_with_mutex (&connection->io_mtx) {
+		if (connection->outq_full_run) {
+			usec = connection->outq_full_run_usec;
+			if (connection->outq_full_since) {
+				now = bgp_outq_full_now();
+				if (now > connection->outq_full_since)
+					usec += now - connection->outq_full_since;
+			}
+
+			/* It has only just begun, which is not the same as not at all */
+			if (!usec)
+				usec = 1;
+		}
+	}
+
+	return usec;
 }
 
 /*

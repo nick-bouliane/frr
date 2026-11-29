@@ -156,6 +156,67 @@ struct bgp_outq_full_summary {
 	int64_t peers_peak_time;
 	/* peers whose output queue was full at least once */
 	uint32_t peers_ever;
+	/*
+	 * peers whose output queue is full now, or was and has not drained to
+	 * half of the limit since: the ones that one of the times in count
+	 * is still going on for
+	 */
+	uint32_t runs;
+};
+
+/*
+ * A slow peer is a peer that does not take what it is sent and that holds
+ * back the other peers of an update subgroup because of it, see
+ * bgp_slow_peer.c. Only the main thread uses these.
+ */
+
+/* seconds between two looks at the output queues */
+#define BGP_SLOW_PEER_SCAN_INTERVAL 1
+/* seconds that an output queue has to be full, "bgp slow-peer detection" */
+#define BGP_SLOW_PEER_THRESHOLD_DEFAULT 30
+/*
+ * Most update subgroups of slow peers at once, for each BGP instance and all
+ * address families together. Each of them is a copy of the subgroup that its
+ * peers were moved out of, which takes memory.
+ */
+#define BGP_SLOW_PEER_SPLIT_MAX 8
+
+/* What is configured for a BGP instance, and the state of its detection */
+struct bgp_slow_peer_conf {
+	/* "bgp slow-peer detection" */
+	bool detection;
+	/* "bgp slow-peer split-update-group dynamic", which implies the above */
+	bool split;
+	/* seconds that an output queue has to be full */
+	uint32_t threshold;
+
+	struct event *t_scan;
+	/* number of the scan, never 0; see bgp_slow_peer_scan() */
+	uint32_t scan;
+	/* there may be peers that are marked slow */
+	bool marked;
+	/* BGP_SLOW_PEER_SPLIT_MAX kept a peer from being split, and it was logged */
+	bool split_max_logged;
+};
+
+/* The state of a peer. Times are on the monotonic clock, in microseconds. */
+struct bgp_slow_peer {
+	/* the peer is slow, since when, and when it last stopped being slow */
+	bool slow;
+	int64_t since;
+	int64_t last;
+	/* times the peer was found slow */
+	uint32_t count;
+	/* times the peer was moved to an update subgroup of its own */
+	uint32_t split_count;
+	/* scratch of a scan: what bgp_outq_full_run() returned */
+	uint64_t run_usec;
+};
+
+/* All peers together; peers that were deleted remain accounted for here */
+struct bgp_slow_peer_summary {
+	uint32_t count;
+	uint32_t split_count;
 };
 
 /* BGP master for system wide configurations and variables.  */
@@ -276,6 +337,9 @@ struct bgp_master {
 	 */
 	struct bgp_outq_full_summary outq_full;
 	pthread_mutex_t outq_full_mtx;
+
+	/* Slow peers, see bgp_slow_peer.c */
+	struct bgp_slow_peer_summary slow_peer;
 
 	struct event *t_bgp_sync_label_manager;
 	struct event *t_bgp_start_label_manager;
@@ -952,6 +1016,9 @@ struct bgp {
 
 	/* BGP default subgroup pkt queue max  */
 	uint32_t default_subgroup_pkt_queue_max;
+
+	/* Detection of slow peers, see bgp_slow_peer.c */
+	struct bgp_slow_peer_conf slow_peer;
 
 	/* BGP default timer.  */
 	uint32_t default_holdtime;
@@ -2134,6 +2201,9 @@ struct peer {
 	 * the io_mtx of the connection of the peer.
 	 */
 	struct bgp_outq_full_stats outq_full;
+
+	/* Whether the peer is a slow peer, see bgp_slow_peer.c */
+	struct bgp_slow_peer slow_peer;
 
 	uint32_t stat_pfx_filter;
 	uint32_t stat_pfx_aspath_loop;

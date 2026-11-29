@@ -1780,6 +1780,74 @@ Defining Peers
    can be put into an update-group together in order to generate a single
    update for them.  The default time is 1000.
 
+.. clicmd:: bgp slow-peer detection [threshold (1-3600)]
+
+   Find the peers that are slow and log it.
+
+   The peers of an update subgroup are sent the same UPDATEs, which are
+   generated once and kept in a short queue until every peer of the subgroup
+   has taken them. A peer that does not take what it is sent holds back the
+   other peers of its subgroup when that queue is full: they are sent no more
+   than it takes.
+
+   A peer is a slow peer when its output queue has been at
+   :clicmd:`bgp output-queue-limit` for the threshold, 30 seconds by default,
+   while it has UPDATEs left to take in an update subgroup that it shares with
+   other peers, and while at most half of the peers of that subgroup have an
+   output queue that is at the limit as well. When most of them do, as is the
+   case when they are all sent a lot at once, no peer is found slow. A peer
+   that is alone in its update subgroups is never a slow peer. A slow peer
+   stops being one when its output queue has drained to half of the limit, or
+   when its session ends.
+
+   The time that is compared with the threshold is the one that
+   :clicmd:`show bgp neighbors` has as the longest time that the output queue
+   was full: it goes on while the queue is filled up as it is written, and it
+   starts over when the queue is down to half of the limit. This takes a
+   :clicmd:`bgp output-queue-limit` that is many times what is written to a
+   peer at once (``write-quanta``, 64 packets at most) and what is kept for an
+   update subgroup (``bgp default subgroup-pkt-queue-max``, 40 packets by
+   default), as the default of 10000 is. With a limit of a hundred packets or
+   so, one write takes the queue down to half of it and no peer is found
+   slow.
+
+   It is logged when a peer becomes a slow peer and when it stops being one.
+   :clicmd:`show bgp neighbors` has under ``Message statistics`` whether the
+   peer is a slow peer and since when, and how many times it was.
+   :clicmd:`show bgp router` has the number of peers that are slow now and how
+   many times a peer was found slow. The counters are reset with
+   ``clear bgp * message-stats``.
+
+   This is not enabled by default. It costs nothing while no output queue is
+   at the limit.
+
+.. clicmd:: bgp slow-peer split-update-group dynamic
+
+   Move the peers that are slow to an update subgroup of their own, so that
+   the other peers of their update subgroup do not wait for them. This enables
+   :clicmd:`bgp slow-peer detection`, which is where the threshold is set.
+
+   The slow peers of an update subgroup are moved when the other peers of
+   that subgroup wait for them. They are moved together, to one new update
+   subgroup, where they are sent what they would have been sent otherwise, at
+   the pace of the slowest of them: nothing is sent again. That subgroup is
+   kept away from the others for as long as one of its peers is a slow peer,
+   and is put back with the other peers after that, when it has been sent all
+   that they have.
+
+   An update subgroup of slow peers is a copy of the one that its peers were
+   in, which takes memory and the time to make it. The slow peers of one
+   update subgroup are moved every second at most, and there are no more than
+   8 update subgroups of slow peers at any time; it is logged when a peer is
+   not moved because of that.
+
+   It is logged when peers are moved, with what was copied and how long that
+   took. :clicmd:`show bgp neighbors` has it with the update subgroup of the
+   address family, and the number of times that the peer was moved under
+   ``Message statistics``. :clicmd:`show bgp router` has the number of slow
+   peers that are moved out of their update subgroup now and how many times a
+   peer was moved.
+
 .. _bgp-configuring-peers:
 
 Configuring Peers

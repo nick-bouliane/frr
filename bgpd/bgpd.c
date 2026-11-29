@@ -86,6 +86,7 @@
 #include "bgpd/bgp_srv6.h"
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_ls_ted.h"
+#include "bgpd/bgp_slow_peer.h"
 
 DEFINE_MTYPE_STATIC(BGPD, PEER_TX_SHUTDOWN_MSG, "Peer shutdown message (TX)");
 DEFINE_QOBJ_TYPE(bgp_master);
@@ -3863,6 +3864,7 @@ peer_init:
 	bgp->default_local_pref = BGP_DEFAULT_LOCAL_PREF;
 	bgp->default_subgroup_pkt_queue_max =
 		BGP_DEFAULT_SUBGROUP_PKT_QUEUE_MAX;
+	bgp->slow_peer.threshold = BGP_SLOW_PEER_THRESHOLD_DEFAULT;
 	bgp_tcp_keepalive_unset(bgp);
 	if (!hidden)
 		bgp_timers_unset(bgp);
@@ -4479,6 +4481,7 @@ int bgp_delete(struct bgp *bgp)
 	event_cancel(&bgp->t_update_delay);
 	event_cancel(&bgp->t_establish_wait);
 	event_cancel(&bgp->t_advertisement_delay);
+	bgp_slow_peer_stop(bgp);
 
 	/* If the clearing event is scheduled, there's an extra ref to
 	 * this 'bgp' - ensure we unlock.
@@ -9024,6 +9027,7 @@ static void peer_reset_message_stats(struct peer *peer)
 		atomic_store_explicit(&peer->dynamic_cap_out, 0,
 				      memory_order_relaxed);
 		bgp_outq_full_peer_reset(peer);
+		bgp_slow_peer_stats_reset(peer);
 	}
 }
 

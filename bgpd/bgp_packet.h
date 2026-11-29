@@ -53,6 +53,7 @@ extern void bgp_keepalive_send(struct peer_connection *connection);
 /* Accounting of the output queues that are at "bgp output-queue-limit" */
 extern int64_t bgp_outq_full_now(void);
 extern void bgp_outq_full_update(struct peer_connection *connection, size_t count);
+extern uint64_t bgp_outq_full_run(struct peer_connection *connection);
 extern void bgp_outq_full_discard(struct peer_connection *connection);
 extern void bgp_outq_full_peer_reset(struct peer *peer);
 extern void bgp_outq_full_summary_reset(void);

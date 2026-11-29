@@ -73,6 +73,7 @@
 #include "bgpd/rfapi/bgp_rfapi_cfg.h"
 #endif
 #include "bgpd/bgp_ls.h"
+#include "bgpd/bgp_slow_peer.h"
 
 FRR_CFG_DEFAULT_BOOL(BGP_IMPORT_CHECK,
 	{
@@ -1264,8 +1265,10 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 	 * doppelganger
 	 */
 	if (sort == clear_all) {
-		if (stype == BGP_CLEAR_MESSAGE_STATS)
+		if (stype == BGP_CLEAR_MESSAGE_STATS) {
 			bgp_outq_full_summary_reset();
+			bgp_slow_peer_summary_reset();
+		}
 
 		if (afi_safi_unspec)
 			bgp_clearing_batch_begin(bgp);
@@ -5024,6 +5027,49 @@ DEFUN (no_bgp_default_subgroup_pkt_queue_max,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	bgp_default_subgroup_pkt_queue_max_unset(bgp);
+	return CMD_SUCCESS;
+}
+
+#define BGP_SLOW_PEER_STR "Peers that hold back the other peers of their update subgroup\n"
+
+DEFPY (bgp_slow_peer_detection,
+       bgp_slow_peer_detection_cmd,
+       "[no] bgp slow-peer detection [threshold (1-3600)$threshold]",
+       NO_STR
+       BGP_STR
+       BGP_SLOW_PEER_STR
+       "Find them and log it\n"
+       "Time that the output queue of a peer has to be full\n"
+       "Seconds\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	bgp->slow_peer.detection = !no;
+	if (no || !threshold_str)
+		bgp->slow_peer.threshold = BGP_SLOW_PEER_THRESHOLD_DEFAULT;
+	else
+		bgp->slow_peer.threshold = threshold;
+
+	bgp_slow_peer_config_update(bgp);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (bgp_slow_peer_split,
+       bgp_slow_peer_split_cmd,
+       "[no] bgp slow-peer split-update-group dynamic",
+       NO_STR
+       BGP_STR
+       BGP_SLOW_PEER_STR
+       "Move them to an update subgroup of their own\n"
+       "When they are found, and until they have caught up\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	bgp->slow_peer.split = !no;
+
+	bgp_slow_peer_config_update(bgp);
+
 	return CMD_SUCCESS;
 }
 
@@ -13250,6 +13296,28 @@ static void bgp_show_outq_full_summary(struct vty *vty, json_object *json)
 			(now - last) / 1000000, (now - last) / 1000 % 1000);
 }
 
+/* Slow peers, all BGP instances together; see bgp_slow_peer.c */
+static void bgp_show_slow_peer_summary(struct vty *vty, json_object *json)
+{
+	uint32_t slow, split;
+
+	bgp_slow_peer_count(&slow, &split);
+
+	if (json) {
+		json_object_int_add(json, "bgpSlowPeers", slow);
+		json_object_int_add(json, "bgpSlowPeersSplit", split);
+		json_object_int_add(json, "bgpSlowPeerCount", bm->slow_peer.count);
+		json_object_int_add(json, "bgpSlowPeerSplitCount", bm->slow_peer.split_count);
+		return;
+	}
+
+	vty_out(vty, "BGP Slow Peers:\n");
+	vty_out(vty, "  Slow peers now: %u, %u moved out of their update subgroup\n", slow, split);
+	vty_out(vty, "  Times a peer was found slow: %u\n", bm->slow_peer.count);
+	vty_out(vty, "  Times a slow peer was moved out of its update subgroup: %u\n",
+		bm->slow_peer.split_count);
+}
+
 DEFPY(show_bgp_router,
       show_bgp_router_cmd,
       "show bgp router [json]",
@@ -13346,6 +13414,7 @@ DEFPY(show_bgp_router,
 		json_object_int_add(json, "bgpInputQueueLimit", bm->inq_limit);
 		json_object_int_add(json, "bgpOutputQueueLimit", bm->outq_limit);
 		bgp_show_outq_full_summary(vty, json);
+		bgp_show_slow_peer_summary(vty, json);
 		json_object_int_add(json, "zebraAnnounceCount",
 				    zebra_announce_count(&bm->zebra_announce_head));
 		json_object_int_add(json, "zebraAnnounceEarlyCount",
@@ -13363,6 +13432,7 @@ DEFPY(show_bgp_router,
 		vty_out(vty, "BGP Input Queue Limit: %d\n", bm->inq_limit);
 		vty_out(vty, "BGP Output Queue Limit: %d\n", bm->outq_limit);
 		bgp_show_outq_full_summary(vty, NULL);
+		bgp_show_slow_peer_summary(vty, NULL);
 		vty_out(vty, "Zebra announce queue (priority): %zu\n",
 			zebra_announce_count(&bm->zebra_announce_early_head));
 		vty_out(vty, "Zebra announce queue (normal): %zu\n",
@@ -15689,6 +15759,8 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					    PAF_UPDGRP(paf)->id);
 			json_object_int_add(json_addr, "subGroupId",
 					    PAF_SUBGRP(paf)->id);
+			json_object_boolean_add(json_addr, "subGroupSlowPeer",
+						bgp_slow_peer_is_split(paf));
 			json_object_int_add(json_addr, "packetQueueLength",
 					    bpacket_queue_virtual_length(paf));
 		}
@@ -16022,8 +16094,9 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 
 		paf = peer_af_find(p, afi, safi);
 		if (paf && PAF_SUBGRP(paf)) {
-			vty_out(vty, "  Update group %" PRIu64", subgroup %" PRIu64 "\n",
-				PAF_UPDGRP(paf)->id, PAF_SUBGRP(paf)->id);
+			vty_out(vty, "  Update group %" PRIu64 ", subgroup %" PRIu64 "%s\n",
+				PAF_UPDGRP(paf)->id, PAF_SUBGRP(paf)->id,
+				bgp_slow_peer_is_split(paf) ? " (of slow peers)" : "");
 			vty_out(vty, "  Packet Queue length %d\n",
 				bpacket_queue_virtual_length(paf));
 		} else {
@@ -16628,6 +16701,39 @@ static void bgp_show_peer_outq_full(struct vty *vty, struct peer *p, json_object
 	if (!since && last)
 		vty_out(vty, ", last %" PRId64 ".%03" PRId64 " seconds ago", (now - last) / 1000000,
 			(now - last) / 1000 % 1000);
+	vty_out(vty, "\n");
+}
+
+/* Whether the peer is a slow peer and how often it was; see bgp_slow_peer.c */
+static void bgp_show_peer_slow(struct vty *vty, struct peer *p, json_object *json)
+{
+	const struct bgp_slow_peer *sp = &p->slow_peer;
+	int64_t now = bgp_outq_full_now();
+
+	if (json) {
+		json_object_boolean_add(json, "slowPeer", sp->slow);
+		if (sp->slow)
+			json_object_int_add(json, "slowPeerTimerMsecs", (now - sp->since) / 1000);
+		json_object_int_add(json, "slowPeerCount", sp->count);
+		json_object_int_add(json, "slowPeerSplitCount", sp->split_count);
+		if (!sp->slow && sp->last)
+			json_object_int_add(json, "slowPeerLastTimerMsecs",
+					    (now - sp->last) / 1000);
+		return;
+	}
+
+	if (sp->slow)
+		vty_out(vty, "    Slow peer, for %" PRId64 ".%03" PRId64 " seconds\n",
+			(now - sp->since) / 1000000, (now - sp->since) / 1000 % 1000);
+
+	if (!sp->count)
+		return;
+
+	vty_out(vty, "    Slow peer %u times, moved out of an update subgroup %u times", sp->count,
+		sp->split_count);
+	if (!sp->slow && sp->last)
+		vty_out(vty, ", last %" PRId64 ".%03" PRId64 " seconds ago",
+			(now - sp->last) / 1000000, (now - sp->last) / 1000 % 1000);
 	vty_out(vty, "\n");
 }
 
@@ -18028,6 +18134,7 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 		json_object_int_add(json_stat, "depthOutq",
 				    (unsigned long)outq_count);
 		bgp_show_peer_outq_full(vty, p, json_stat);
+		bgp_show_peer_slow(vty, p, json_stat);
 		json_object_int_add(json_stat, "opensSent",
 				    atomic_load_explicit(&p->open_out,
 							 memory_order_relaxed));
@@ -18115,6 +18222,7 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 		vty_out(vty, "    Inq depth is %zu\n", inq_count);
 		vty_out(vty, "    Outq depth is %zu\n", outq_count);
 		bgp_show_peer_outq_full(vty, p, NULL);
+		bgp_show_peer_slow(vty, p, NULL);
 		vty_out(vty, "                         Sent       Rcvd\n");
 		vty_out(vty, "    Opens:         %10zu %10zu\n", open_out,
 			open_in);
@@ -22417,6 +22525,15 @@ int bgp_config_write(struct vty *vty)
 			vty_out(vty, " bgp default subgroup-pkt-queue-max %u\n",
 				bgp->default_subgroup_pkt_queue_max);
 
+		/* BGP slow peers */
+		if (bgp->slow_peer.threshold != BGP_SLOW_PEER_THRESHOLD_DEFAULT)
+			vty_out(vty, " bgp slow-peer detection threshold %u\n",
+				bgp->slow_peer.threshold);
+		else if (bgp->slow_peer.detection)
+			vty_out(vty, " bgp slow-peer detection\n");
+		if (bgp->slow_peer.split)
+			vty_out(vty, " bgp slow-peer split-update-group dynamic\n");
+
 		/* BGP client-to-client reflection. */
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT))
 			vty_out(vty, " no bgp client-to-client reflection\n");
@@ -23568,6 +23685,8 @@ void bgp_vty_init(void)
 	/* "bgp default subgroup-pkt-queue-max" commands. */
 	install_element(BGP_NODE, &bgp_default_subgroup_pkt_queue_max_cmd);
 	install_element(BGP_NODE, &no_bgp_default_subgroup_pkt_queue_max_cmd);
+	install_element(BGP_NODE, &bgp_slow_peer_detection_cmd);
+	install_element(BGP_NODE, &bgp_slow_peer_split_cmd);
 
 	/* bgp ibgp-allow-policy-mods command */
 	install_element(BGP_NODE, &bgp_rr_allow_outbound_policy_cmd);

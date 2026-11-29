@@ -282,6 +282,23 @@ struct update_subgroup {
 
 	uint16_t flags;
 #define SUBGRP_FLAG_NEEDS_REFRESH (1 << 0)
+/*
+ * The peers of the subgroup were moved to it because they are slow peers.
+ * For as long as one of them is, the subgroup is not merged with another and
+ * no peer is added to it. See update_subgroup_has_slow_peer(), which is what
+ * resets this, and bgp_slow_peer.c.
+ */
+#define SUBGRP_FLAG_SLOW_PEER (1 << 1)
+
+	/*
+	 * Scratch of the detection of slow peers: the number of the scan that
+	 * counted, and how many peers of the subgroup it found with an output
+	 * queue that is or was full. See bgp_slow_peer_scan().
+	 */
+	uint32_t slow_scan;
+	uint32_t slow_scan_runs;
+	/* the number of the scan that counted it as a subgroup of slow peers */
+	uint32_t slow_scan_split;
 };
 
 /*
@@ -392,6 +409,12 @@ extern int update_group_adjust_soloness(struct peer *peer, int set);
 extern void update_subgroup_remove_peer(struct update_subgroup *subgrp, struct peer_af *paf);
 extern struct bgp_table *update_subgroup_rib(struct update_subgroup *);
 extern void update_subgroup_split_peer(struct peer_af *paf, struct update_group *updgrp);
+extern bool update_subgroup_has_slow_peer(struct update_subgroup *subgrp);
+extern bool update_subgroup_split_slow_peer_ready(struct peer_af *paf);
+extern struct update_subgroup *update_subgroup_split_slow_peers(struct peer_af **pafs,
+								unsigned int count,
+								unsigned int *advs,
+								unsigned int *pkts);
 extern bool update_subgroup_check_merge(struct update_subgroup *subgrp, const char *reason);
 extern bool update_subgroup_trigger_merge_check(struct update_subgroup *subgrp, int force);
 extern void update_group_policy_update(struct bgp *bgp,

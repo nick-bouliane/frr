@@ -41,6 +41,7 @@
 #include "bgpd/bgp_route.h"
 #include "bgpd/bgp_filter.h"
 #include "bgpd/bgp_io.h"
+#include "bgpd/bgp_label.h"
 #include "bgpd/bgp_trace.h"
 
 /********************
@@ -1343,6 +1344,30 @@ void update_subgroup_remove_peer(struct update_subgroup *subgrp,
 	update_subgroup_check_merge(subgrp, "removed peer from subgroup");
 }
 
+/*
+ * update_subgroup_has_slow_peer
+ *
+ * Returns true if the subgroup is one that slow peers were moved to, see
+ * update_subgroup_split_slow_peers(), and one of its peers still is a slow
+ * peer. It is like any other subgroup when none is: they stopped being slow,
+ * or they left it, with their session or because their policy changed.
+ */
+bool update_subgroup_has_slow_peer(struct update_subgroup *subgrp)
+{
+	struct peer_af *paf;
+
+	if (!CHECK_FLAG(subgrp->flags, SUBGRP_FLAG_SLOW_PEER))
+		return false;
+
+	SUBGRP_FOREACH_PEER (subgrp, paf) {
+		if (paf->peer->slow_peer.slow)
+			return true;
+	}
+
+	UNSET_FLAG(subgrp->flags, SUBGRP_FLAG_SLOW_PEER);
+	return false;
+}
+
 static struct update_subgroup *update_subgroup_find(struct update_group *updgrp,
 						    struct peer_af *paf)
 {
@@ -1371,6 +1396,10 @@ static struct update_subgroup *update_subgroup_find(struct update_group *updgrp,
 		if (update_subgroup_needs_refresh(subgrp))
 			continue;
 
+		/* Slow peers are kept away from the others */
+		if (update_subgroup_has_slow_peer(subgrp))
+			continue;
+
 		break;
 	}
 
@@ -1385,6 +1414,14 @@ static struct update_subgroup *update_subgroup_find(struct update_group *updgrp,
  */
 static bool update_subgroup_ready_for_merge(struct update_subgroup *subgrp)
 {
+	/*
+	 * Not ready for as long as it has a slow peer, however little is
+	 * queued for it: that peer would hold back the peers that it is
+	 * merged with as soon as there is something to send again, and would
+	 * have to be moved out again, which is not cheap.
+	 */
+	if (update_subgroup_has_slow_peer(subgrp))
+		return false;
 
 	/*
 	 * Not ready if there are any encoded packets waiting to be written
@@ -1592,6 +1629,21 @@ static void update_subgroup_copy_adj_out(struct update_subgroup *source,
  *
  * Returns the number of packets copied.
  */
+/* Add a copy of a packet to the packet queue of a subgroup */
+static struct bpacket *update_subgroup_copy_packet(struct update_subgroup *dest,
+						   struct bpacket *pkt)
+{
+	struct bpacket *copy;
+
+	copy = bpacket_queue_add(SUBGRP_PKTQ(dest), stream_dup(pkt->buffer), &pkt->arr);
+
+	/* What it takes to send each peer its MED, see bpacket_reformat_for_peer() */
+	copy->fanout_key_valid = pkt->fanout_key_valid;
+	copy->fanout_partial_key = pkt->fanout_partial_key;
+
+	return copy;
+}
+
 static int update_subgroup_copy_packets(struct update_subgroup *dest,
 					struct bpacket *pkt)
 {
@@ -1599,11 +1651,63 @@ static int update_subgroup_copy_packets(struct update_subgroup *dest,
 
 	count = 0;
 	while (pkt && pkt->buffer) {
-		bpacket_queue_add(SUBGRP_PKTQ(dest), stream_dup(pkt->buffer),
-				  &pkt->arr);
+		update_subgroup_copy_packet(dest, pkt);
 		count++;
 		pkt = bpacket_next(pkt);
 	}
+
+	return count;
+}
+
+/*
+ * update_subgroup_clone_adj_out
+ *
+ * Make the adj out of a subgroup that has none the same as the one of
+ * another: what was advertised, like update_subgroup_copy_adj_out() does, and
+ * what is queued to be advertised and to be withdrawn as well. The subgroup
+ * then has to be sent what the other one will be, no more and no less, and
+ * does not need a refresh.
+ *
+ * Returns the number of advertisements and withdrawals that were queued.
+ */
+static unsigned int update_subgroup_clone_adj_out(struct update_subgroup *source,
+						  struct update_subgroup *dest)
+{
+	struct bgp_adj_out *aout, *aout_copy;
+	struct bgp_advertise *adv, *adv_copy;
+	unsigned int count = 0;
+
+	SUBGRP_FOREACH_ADJ (source, aout) {
+		aout_copy = bgp_adj_out_alloc(dest, aout->dest, aout->addpath_tx_id);
+		aout_copy->attr = aout->attr ? bgp_attr_intern(aout->attr) : NULL;
+		aout_copy->labels = bgp_labels_intern(aout->labels);
+
+		adv = aout->adv;
+		if (!adv)
+			continue;
+
+		adv_copy = bgp_advertise_new();
+		adv_copy->dest = adv->dest;
+		adv_copy->adj = aout_copy;
+		aout_copy->adv = adv_copy;
+		count++;
+
+		/* A withdrawal has no attributes and no path */
+		if (!adv->baa) {
+			bgp_adv_fifo_add_tail(&dest->sync->withdraw, adv_copy);
+			continue;
+		}
+
+		if (adv->pathi)
+			adv_copy->pathi = bgp_path_info_lock(adv->pathi);
+		adv_copy->baa = bgp_advertise_attr_intern(dest->hash,
+							  bgp_attr_intern(adv->baa->attr));
+		bgp_advertise_add(adv_copy->baa, adv_copy);
+		bgp_adv_fifo_add_tail(&dest->sync->update, adv_copy);
+	}
+
+	dest->scount = source->scount;
+	dest->pscount = source->pscount;
 
 	return count;
 }
@@ -1953,6 +2057,160 @@ void update_subgroup_split_peer(struct peer_af *paf,
 	update_subgroup_remove_peer(paf->subgroup, paf);
 
 	update_subgroup_add_peer(subgrp, paf, 1);
+}
+
+/*
+ * update_subgroup_split_slow_peer_ready
+ *
+ * Returns true if moving the given peer out of its subgroup with
+ * update_subgroup_split_slow_peers() is possible, and of use to the other
+ * peers of its subgroup.
+ */
+bool update_subgroup_split_slow_peer_ready(struct peer_af *paf)
+{
+	struct update_subgroup *subgrp = paf->subgroup;
+
+	/* Nobody to hold back, or moved for being slow already */
+	if (!subgrp || subgrp->peer_count < 2 || CHECK_FLAG(subgrp->flags, SUBGRP_FLAG_SLOW_PEER))
+		return false;
+
+	/* The peer has taken all the packets of the subgroup: it is not behind */
+	if (!paf->next_pkt_to_send || !paf->next_pkt_to_send->buffer)
+		return false;
+
+	/*
+	 * Peers of the subgroup that are ahead only wait for the ones that
+	 * are behind when the packet queue is full.
+	 */
+	if (!CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_PKTQ_PAUSED) &&
+	    !bpacket_queue_is_full(SUBGRP_INST(subgrp), SUBGRP_PKTQ(subgrp)))
+		return false;
+
+	/*
+	 * The adj out of the subgroup is not what its peers are to be sent
+	 * before it has announced the table, and a peer that is about to be
+	 * announced the table is moved out of the subgroup for it anyway.
+	 */
+	if (event_is_scheduled(subgrp->t_coalesce) || update_subgroup_needs_refresh(subgrp) ||
+	    event_is_scheduled(paf->t_announce_route))
+		return false;
+
+	return true;
+}
+
+/*
+ * update_subgroup_split_slow_peers
+ *
+ * Move peers of a subgroup that are behind to a new subgroup, together, so
+ * that the other peers of the subgroup do not have to wait for them. To be
+ * called for peers that update_subgroup_split_slow_peer_ready() is true for.
+ *
+ * The new subgroup is a copy of the old one: what was advertised, what is
+ * queued to be advertised or withdrawn, and the packets that the peers have
+ * not taken, each peer being at the copy of the packet that it was at.
+ * Nothing is sent again and the table is not walked, unlike with
+ * update_subgroup_split_peer() which leaves what is queued behind and counts
+ * on a refresh.
+ *
+ * No peer is added to the new subgroup and it is not merged until
+ * bgp_slow_peer.c finds that its peers are not slow anymore, see
+ * SUBGRP_FLAG_SLOW_PEER. It is merged like any other subgroup after that,
+ * when it has caught up.
+ *
+ * Returns the new subgroup, and how many queued advertisements and packets
+ * were copied, for the log.
+ */
+struct update_subgroup *update_subgroup_split_slow_peers(struct peer_af **pafs, unsigned int count,
+							 unsigned int *advs, unsigned int *pkts)
+{
+	struct update_subgroup *old_subgrp = pafs[0]->subgroup;
+	struct update_group *updgrp = old_subgrp->update_group;
+	struct update_subgroup *subgrp;
+	struct bpacket *pkt, *copy, **next;
+	struct peer_af *paf;
+	unsigned int i;
+
+	subgrp = update_subgroup_create(updgrp);
+	update_subgroup_inherit_info(subgrp, old_subgrp);
+
+	/* Those are about peers of the old subgroup, not about its adj out */
+	UNSET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+	UNSET_FLAG(subgrp->sflags, SUBGRP_STATUS_PKTQ_PAUSED);
+
+	subgrp->split_from.update_group_id = updgrp->id;
+	subgrp->split_from.subgroup_id = old_subgrp->id;
+
+	*advs = update_subgroup_clone_adj_out(old_subgrp, subgrp);
+
+	/*
+	 * The packets, from the first that one of the peers has left to take,
+	 * and for each peer the copy of the one that it is at.
+	 */
+	next = XCALLOC(MTYPE_TMP, count * sizeof(*next));
+	*pkts = 0;
+	for (pkt = bpacket_queue_first(SUBGRP_PKTQ(old_subgrp)); pkt && pkt->buffer;
+	     pkt = bpacket_next(pkt)) {
+		copy = NULL;
+
+		for (i = 0; i < count; i++) {
+			if (pafs[i]->next_pkt_to_send != pkt)
+				continue;
+
+			if (!copy)
+				copy = update_subgroup_copy_packet(subgrp, pkt);
+			next[i] = copy;
+		}
+
+		if (!copy && *pkts)
+			copy = update_subgroup_copy_packet(subgrp, pkt);
+		if (copy)
+			(*pkts)++;
+	}
+
+	/* The same as the old subgroup: it can be merged when it has caught up */
+	subgrp->version = old_subgrp->version;
+	subgrp->v_coalesce = old_subgrp->v_coalesce;
+
+	SET_FLAG(subgrp->flags, SUBGRP_FLAG_SLOW_PEER);
+
+	/*
+	 * Taking a peer out of the old subgroup takes the packets that only
+	 * it had left to send out of the packet queue, and gets the peers
+	 * that waited for room in it going again.
+	 */
+	for (i = 0; i < count; i++) {
+		paf = pafs[i];
+
+		if (BGP_DEBUG(update_groups, UPDATE_GROUPS))
+			zlog_debug("u%" PRIu64 ":s%" PRIu64 " slow peer %s split and moved into u%"
+				   PRIu64 ":s%" PRIu64,
+				   updgrp->id, old_subgrp->id, paf->peer->host, updgrp->id,
+				   subgrp->id);
+		frrtrace(6, frr_bgp, ug_subgroup_split_peer, updgrp->id, old_subgrp->id,
+			 old_subgrp->peer_count, paf->peer->host, updgrp->id, subgrp->id);
+
+		SUBGRP_INCR_STAT(old_subgrp, split_events);
+
+		update_subgroup_remove_peer_internal(old_subgrp, paf);
+		update_subgroup_add_peer(subgrp, paf, 0);
+
+		/* It is at the end of the packet queue: put it where it was */
+		if (next[i]) {
+			LIST_REMOVE(paf, pkt_train);
+			bpacket_add_peer(next[i], paf);
+		}
+	}
+
+	XFREE(MTYPE_TMP, next);
+
+	/* As update_subgroup_remove_peer() does; the old subgroup may be gone after this */
+	if (!update_subgroup_check_delete(old_subgrp))
+		update_subgroup_check_merge(old_subgrp, "slow peers moved out of subgroup");
+
+	/* The peers have packets to take and to build in the new subgroup */
+	subgroup_trigger_write(subgrp);
+
+	return subgrp;
 }
 
 void update_bgp_group_init(struct bgp *bgp)

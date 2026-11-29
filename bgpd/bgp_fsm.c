@@ -45,6 +45,7 @@
 #include "bgpd/bgp_vty.h"
 #include "bgpd/bgp_trace.h"
 #include "bgpd/bgp_ls.h"
+#include "bgpd/bgp_slow_peer.h"
 
 DEFINE_HOOK(peer_backward_transition, (struct peer * peer), (peer));
 DEFINE_HOOK(peer_status_changed, (struct peer * peer), (peer));
@@ -2235,6 +2236,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		if (BGP_DEBUG(update_groups, UPDATE_GROUPS))
 			zlog_debug("%s remove from all update group for %s", peer->host,
 				   bgp_peer_get_connection_direction_string(connection));
+		bgp_slow_peer_session_end(peer);
 		update_group_remove_peer_afs(peer);
 
 		/* Withdraw Link NLRI for BGP session (local -> peer) */
