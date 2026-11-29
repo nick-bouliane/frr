@@ -804,6 +804,7 @@ void subgroup_announce_table(struct update_subgroup *subgrp,
 	safi_t safi;
 	safi_t safi_rib;
 	bool addpath_capable;
+	bool nothing_selected;
 
 	peer = SUBGRP_PEER(subgrp);
 	afi = SUBGRP_AFI(subgrp);
@@ -826,7 +827,21 @@ void subgroup_announce_table(struct update_subgroup *subgrp,
 	subgrp->pscount = 0;
 	SET_FLAG(subgrp->sflags, SUBGRP_STATUS_TABLE_REPARSING);
 
-	for (dest = bgp_table_top(table); dest; dest = bgp_route_next(dest)) {
+	/*
+	 * Only a path that is selected is announced, unless the peer is sent
+	 * additional paths, and the version of a table is bumped before a
+	 * path of it is selected, see bgp_bump_version(). So a table whose
+	 * version is 0 has nothing to announce, whatever it holds: no best
+	 * path was selected in it yet.
+	 *
+	 * That is every table for as long as path selection is deferred after
+	 * a restart. Each session that comes up then would walk all that the
+	 * peers have sent so far, to announce nothing.
+	 */
+	nothing_selected = !addpath_capable && !bgp_table_version(table);
+
+	for (dest = nothing_selected ? NULL : bgp_table_top(table); dest;
+	     dest = bgp_route_next(dest)) {
 
 		if (addpath_capable)
 			subgrp_announce_addpath_best_selected(dest, subgrp);
