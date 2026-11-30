@@ -1592,6 +1592,70 @@ bool ecommunity_match(const struct ecommunity *ecom1,
 		return false;
 }
 
+/*
+ * The local administrator of a route target, which is the number after the
+ * colon: four bytes of it after an AS number of two bytes, two bytes of it
+ * after an IPv4 address or an AS number of four bytes.
+ *
+ * False if the extended community is not a route target.
+ */
+static bool ecommunity_rt_local_admin(const uint8_t *val, uint32_t *local_admin)
+{
+	if (val[1] != ECOMMUNITY_ROUTE_TARGET)
+		return false;
+
+	switch (val[0]) {
+	case ECOMMUNITY_ENCODE_AS:
+		*local_admin = ((uint32_t)val[4] << 24) | ((uint32_t)val[5] << 16) |
+			       ((uint32_t)val[6] << 8) | val[7];
+		return true;
+	case ECOMMUNITY_ENCODE_IP:
+	case ECOMMUNITY_ENCODE_AS4:
+		*local_admin = ((uint32_t)val[6] << 8) | val[7];
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Like ecommunity_match(), with the global administrator of the route targets
+ * of ecom2 a wildcard: true if for each of them, ecom1 has a route target
+ * that has the same local administrator, whatever its global administrator
+ * is, an AS number or an IPv4 address.
+ *
+ * This is how "route-target import *:NN" matches, see
+ * mask_ecom_global_admin().
+ */
+bool ecommunity_match_rt_local_admin(const struct ecommunity *ecom1,
+				     const struct ecommunity *ecom2)
+{
+	uint32_t want, have;
+	uint32_t i, j;
+
+	if (!ecom1 || !ecom2 || !ecom2->size)
+		return false;
+
+	if (ecom1->unit_size != ECOMMUNITY_SIZE || ecom2->unit_size != ECOMMUNITY_SIZE)
+		return false;
+
+	for (j = 0; j < ecom2->size; j++) {
+		if (!ecommunity_rt_local_admin(ecom2->val + j * ECOMMUNITY_SIZE, &want))
+			return false;
+
+		for (i = 0; i < ecom1->size; i++) {
+			if (ecommunity_rt_local_admin(ecom1->val + i * ECOMMUNITY_SIZE, &have) &&
+			    have == want)
+				break;
+		}
+
+		if (i == ecom1->size)
+			return false;
+	}
+
+	return true;
+}
+
 /* return last occurrence of color */
 /* it will be the greatest color value */
 extern uint32_t ecommunity_select_color(const struct ecommunity *ecom)

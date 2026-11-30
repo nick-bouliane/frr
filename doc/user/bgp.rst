@@ -5618,6 +5618,14 @@ Displaying Routes by Route Target
    displays only routes that have an exact match with no other extended
    communities. 
 
+   The route target can be given as ``*:NN``, where ``*`` is a wildcard for
+   what is before the colon, as it is in ``route-target import``. Then the
+   routes that are displayed are the ones that have a route target with
+   ``NN`` after the colon, whatever is before it: an AS number of two or of
+   four bytes, or an IPv4 address. With a VNI as ``NN``, these are the routes
+   of that VNI from all the routers that export them with a route target of
+   their own. ``exact-match`` cannot be used with a wildcard.
+
    If ``json`` option is specified, output is displayed in JSON format.
 
 Displaying Routes by Route Distinguisher

@@ -1384,6 +1384,14 @@ static int bgp_show_ethernet_vpn(struct vty *vty, struct prefix_rd *prd,
 							    ecom))
 						continue;
 				}
+				if (type == bgp_show_type_extcommunity_rt_wildcard) {
+					struct ecommunity *ecom = output_arg;
+					struct ecommunity *pi_ecom;
+
+					pi_ecom = bgp_attr_get_ecommunity(pi->attr);
+					if (!ecommunity_match_rt_local_admin(pi_ecom, ecom))
+						continue;
+				}
 				if (type == bgp_show_type_lcommunity_exact) {
 					struct lcommunity *lcom = output_arg;
 
@@ -2051,15 +2059,16 @@ DEFUN(show_bgp_l2vpn_evpn_rt,
       L2VPN_HELP_STR
       EVPN_HELP_STR
       "Display routes matching the route-target\n"
-      "Route target (A.B.C.D:MN|AA:NN|AA:NNNNNN)\n"
+      "Route target (A.B.C.D:MN|AA:NN|AA:NNNNNN|*:NN|*:NNNNNN)\n"
       "Exact match of the route-target\n"
       JSON_STR)
 {
 	int idx = 0;
 	int ret = 0;
-	const char *rt_str;
+	char *rt_str;
 	struct ecommunity *ecom;
 	int show_type = bgp_show_type_extcommunity;
+	bool is_wildcard;
 
 	argv_find(argv, argc, "RT", &idx);
 	rt_str = argv[idx]->arg;
@@ -2067,7 +2076,35 @@ DEFUN(show_bgp_l2vpn_evpn_rt,
 	if ((idx + 1) < argc && strmatch(argv[idx + 1]->text, "exact-match"))
 		show_type = bgp_show_type_extcommunity_exact;
 
+	/*
+	 * "*:NN" is any route target that has NN after the colon, whatever is
+	 * before it, as in "route-target import *:NN". It is parsed the same
+	 * way: as "0:NN", to keep the number.
+	 */
+	is_wildcard = (rt_str[0] == '*');
+	if (is_wildcard) {
+		/* Nothing after the colon is parsed as 0, which was not asked for */
+		if (rt_str[1] != ':' || !isdigit((unsigned char)rt_str[2])) {
+			vty_out(vty, "%% Malformed Route Target list\n");
+			return CMD_WARNING;
+		}
+
+		if (show_type == bgp_show_type_extcommunity_exact) {
+			vty_out(vty,
+				"%% exact-match cannot be used with a wildcard route target\n");
+			return CMD_WARNING;
+		}
+
+		show_type = bgp_show_type_extcommunity_rt_wildcard;
+		rt_str[0] = '0';
+	}
+
 	ecom = ecommunity_str2com(rt_str, ECOMMUNITY_ROUTE_TARGET, 0);
+
+	/* Put it back as it was */
+	if (is_wildcard)
+		rt_str[0] = '*';
+
 	if (!ecom) {
 		vty_out(vty, "%% Malformed Route Target list\n");
 		return CMD_WARNING;

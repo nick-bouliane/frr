@@ -383,6 +383,8 @@ extern void ecommunity_strfree(char **s);
 extern bool ecommunity_include_one(struct ecommunity *ecom, uint8_t *ptr);
 extern bool ecommunity_include(struct ecommunity *e1, struct ecommunity *e2);
 extern bool ecommunity_match(const struct ecommunity *ecom1, const struct ecommunity *ecom2);
+extern bool ecommunity_match_rt_local_admin(const struct ecommunity *ecom1,
+					    const struct ecommunity *ecom2);
 extern const char *ecommunity_str(struct ecommunity *ecom);
 extern struct ecommunity_val *ecommunity_lookup(const struct ecommunity *ecom,
 						uint8_t type, uint8_t subtype);
