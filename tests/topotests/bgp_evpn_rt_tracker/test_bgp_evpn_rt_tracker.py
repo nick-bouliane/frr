@@ -16,26 +16,34 @@ that each of them announces:
   r2 (192.168.2.2)
     vrf-101: RT 65000:101                      2 routes (IPv4, IPv6)
     vrf-102: RT 65002:102                      1 route
+    vrf-104: RT 65000:104                      1 route, RD 65000:104
   r3 (192.168.2.3)
     vrf-101: RT 65000:101                      2 routes (IPv4, IPv6)
     vrf-102: RT 4200000003:102                 1 route
     vrf-103: RT 65003:103 and 192.168.0.3:103  1 route
+    vrf-104: RT 65003:104                      1 route, RD 65000:104
 
 So that there is a route target that both announce, a number after the colon
 that they announce with something else before it, a route with two route
 targets, and each of the three encodings of a route target: an AS number of
-two bytes, an AS number of four bytes, an IPv4 address.
+two bytes, an AS number of four bytes, an IPv4 address. And the route of
+vrf-104 is the same one from both, the same RD and the same prefix: r1 has two
+paths for it and one of them only is the best path.
 
 Tests verify, on r1:
   1. the peers that a route target is tracked with, and with a wildcard for
      what is before the colon, the route targets and the peers of each
   2. the count of routes of each peer for a route target
-  3. that a peer leaves a route target with the last of its routes that has it
-  4. that a peer that goes down leaves all of its route targets, and gets them
+  3. that a peer is tracked with the route targets of a route that is not the
+     best path
+  4. that a peer leaves a route target with the last of its routes that has it
+  5. that a peer that goes down leaves all of its route targets, and gets them
      again when it is back
-  5. that a route target is still found when its routes are withdrawn after
+  6. that a route that is sent again with other route targets, without being
+     withdrawn, is tracked with the ones that it has
+  7. that a route target is still found when its routes are withdrawn after
      the threshold between the general and the VPC route targets was changed
-  6. that a malformed route target is refused
+  8. that a malformed route target is refused
 """
 
 import os
@@ -58,7 +66,7 @@ R2 = "192.168.2.2"
 R3 = "192.168.2.3"
 
 # The VRFs of each router that advertises routes
-VRFS = {"r2": (101, 102), "r3": (101, 102, 103)}
+VRFS = {"r2": (101, 102, 104), "r3": (101, 102, 103, 104)}
 
 
 def build_topo(tgen):
@@ -230,9 +238,44 @@ def test_rt_tracker_rt():
             "0:101": [],
             "192.168.0.2:103": [],
             # Nobody has this number, and 10 is not 101
-            "*:104": [],
+            "*:199": [],
             "*:10": [],
         },
+    )
+
+
+def test_rt_tracker_rt_not_best():
+    """
+    A peer is tracked with the route targets of each route that it announces,
+    not only of the ones that are the best path: r2 and r3 announce the same
+    route, each with a route target of its own, and one only is selected.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    def _check_paths():
+        output = r1.vtysh_cmd("show bgp l2vpn evpn rt *:104 json", isjson=True)
+        route = output.get("65000:104", {}).get("[5]:[0]:[32]:[10.0.104.1]", {})
+        paths = route.get("paths", [])
+        best = [path for path in paths if path.get("bestpath")]
+        if len(paths) != 2 or len(best) != 1:
+            return "{} paths, {} best: {}".format(len(paths), len(best), output)
+        return None
+
+    _, result = topotest.run_and_expect(_check_paths, None, count=60, wait=1)
+    assert result is None, result
+
+    _expect(
+        r1,
+        {
+            "65000:104": [("65000:104", [(R2, 1)])],
+            "65003:104": [("65003:104", [(R3, 1)])],
+            "*:104": [("65000:104", [(R2, 1)]), ("65003:104", [(R3, 1)])],
+        },
+        detail=True,
     )
 
 
@@ -332,6 +375,8 @@ def test_rt_tracker_rt_peer_down():
             "*:102": [("65002:102", [R2])],
             "4200000003:102": [],
             "*:103": [],
+            # r2 has the route that both had
+            "*:104": [("65000:104", [R2])],
         },
     )
 
@@ -343,8 +388,59 @@ def test_rt_tracker_rt_peer_down():
             "65000:101": [("65000:101", [R2])],
             "*:102": [("65002:102", [R2]), ("4200000003:102", [R3])],
             "*:103": [("65003:103", [R3]), ("192.168.0.3:103", [R3])],
+            "*:104": [("65000:104", [R2]), ("65003:104", [R3])],
         },
     )
+
+
+def test_rt_tracker_rt_change():
+    """
+    A route that a peer sends again with other route targets, without a
+    withdraw, is tracked with the route targets that it has: r3 adds a route
+    target to the routes that it sends, then no longer does.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r3 = tgen.gears["r3"]
+
+    # What r3 is tracked with, for its 3 routes, and is still to be
+    others = {
+        "*:102": [("65002:102", [(R2, 1)]), ("4200000003:102", [(R3, 1)])],
+        "*:103": [("65003:103", [(R3, 1)]), ("192.168.0.3:103", [(R3, 1)])],
+        "*:104": [("65000:104", [(R2, 1)]), ("65003:104", [(R3, 1)])],
+    }
+    _expect(r1, dict(others, **{"*:105": []}), detail=True)
+
+    _configure(
+        r3,
+        [
+            "route-map RM-ADD-RT permit 10",
+            "set extcommunity rt 65003:105",
+            "router bgp 65000",
+            "address-family l2vpn evpn",
+            "neighbor 192.168.2.1 route-map RM-ADD-RT out",
+        ],
+    )
+    r3.vtysh_cmd("clear bgp l2vpn evpn 192.168.2.1 soft out")
+    _expect(
+        r1,
+        dict(others, **{"*:105": [("65003:105", [(R3, 3)])]}),
+        detail=True,
+    )
+
+    _configure(
+        r3,
+        [
+            "router bgp 65000",
+            "address-family l2vpn evpn",
+            "no neighbor 192.168.2.1 route-map RM-ADD-RT out",
+        ],
+    )
+    r3.vtysh_cmd("clear bgp l2vpn evpn 192.168.2.1 soft out")
+    _expect(r1, dict(others, **{"*:105": [], "65003:105": []}), detail=True)
 
 
 def test_rt_tracker_rt_threshold():
@@ -373,7 +469,7 @@ def test_rt_tracker_rt_threshold():
     _expect(r1, {"65002:102": [], "*:102": [("4200000003:102", [R3])]})
 
     output = r1.vtysh_cmd("show rt-tracker peer {}".format(R2))
-    assert "General RTs: 65000:101\n" in output, output
+    assert "General RTs: 65000:101 65000:104\n" in output, output
     assert "65002:102" not in output, output
 
     # Tracked again, it is a VPC one
@@ -389,7 +485,7 @@ def test_rt_tracker_rt_threshold():
 
     output = r1.vtysh_cmd("show rt-tracker peer {}".format(R2))
     assert "VPC RTs: 65002:102\n" in output, output
-    assert "General RTs: 65000:101\n" in output, output
+    assert "General RTs: 65000:101 65000:104\n" in output, output
 
     _configure(r1, ["no rt-tracker vpc-threshold"])
 

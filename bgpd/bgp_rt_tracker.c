@@ -1,7 +1,9 @@
 /*
  * bgp_rt_tracker.c — Per-peer Route Target tracker for EVPN
  *
- * Hooks into bgp_route_update to learn which RTs each peer advertises.
+ * Learns which RTs each peer advertises: the ones of each of its routes that
+ * is in the EVPN table, whether it is the best path or not, from the hooks
+ * that tell when a path is added, removed, or gets other attributes.
  * Maintains a per-peer hash of RT sets with refcounts, logs transitions
  * (peer joins/leaves an RT) when debug is enabled.
  *
@@ -170,7 +172,13 @@ static void *peer_rt_hash_alloc(void *data)
 	struct peer_rt_entry *entry;
 
 	entry = XCALLOC(MTYPE_RT_TRACKER_ENTRY, sizeof(*entry));
-	entry->peer = src->peer;
+
+	/*
+	 * A peer is tracked as long as one of its routes is, and each of its
+	 * paths holds it. It is held here too, not to be left with a peer
+	 * that is freed if a route was not counted down.
+	 */
+	entry->peer = peer_lock(src->peer);
 	entry->first_seen = monotime(NULL);
 	return entry;
 }
@@ -340,7 +348,7 @@ static struct rt_slot *peer_rt_slot_find(struct peer_rt_entry *entry, const stru
 }
 
 /* The peer is no longer tracked: out of the index, and freed */
-static void peer_rt_entry_free(struct peer_rt_entry *entry)
+static void peer_rt_entry_free(struct peer_rt_entry *entry, bool unlock)
 {
 	uint32_t i;
 
@@ -348,6 +356,9 @@ static void peer_rt_entry_free(struct peer_rt_entry *entry)
 		rt_index_del_peer(&entry->vpc_rts[i].rt, entry);
 	for (i = 0; i < entry->gen_count; i++)
 		rt_index_del_peer(&entry->gen_rts[i].rt, entry);
+
+	if (unlock)
+		peer_unlock(entry->peer);
 
 	XFREE(MTYPE_RT_TRACKER_SLOTS, entry->vpc_rts);
 	XFREE(MTYPE_RT_TRACKER_SLOTS, entry->gen_rts);
@@ -457,87 +468,55 @@ static void rt_tracker_process_rt(struct peer_rt_entry *entry,
 }
 
 /* ===================================================================
- * Hook: bgp_route_update
+ * Hooks: a path is added, removed, or gets other attributes
  * =================================================================== */
 
-static int rt_tracker_route_update(struct bgp *bgp, afi_t afi, safi_t safi,
-				   struct bgp_dest *bn,
-				   struct bgp_path_info *old_route,
-				   struct bgp_path_info *new_route)
+/*
+ * What is tracked is each route that a peer announces and that is accepted:
+ * its path in the EVPN table, whether it is the best one or not, from when it
+ * is added to when it is removed. A route that is withdrawn is removed once
+ * the withdraw is processed, and the routes of a peer that goes down are when
+ * they are cleared: the ones that are kept as stale for a graceful restart
+ * stay tracked.
+ *
+ * Only type-5 (IP prefix) routes, and not the ones that are originated here
+ * nor the copies of routes that are imported in the table of a VNI.
+ */
+static bool rt_tracker_path_is_tracked(struct bgp_dest *dest, struct bgp_path_info *pi)
 {
-	const struct prefix *pfx;
+	const struct bgp_table *table = bgp_dest_table(dest);
 	const struct prefix_evpn *evp;
-	struct bgp_path_info *route;
-	struct ecommunity *ecom;
-	struct peer_rt_entry *entry;
-	bool is_announce;
-	uint32_t i;
-
-	if (afi != AFI_L2VPN || safi != SAFI_EVPN)
-		return 0;
 
 	if (!peer_rt_hash)
-		return 0;
+		return false;
 
-	/*
-	 * TODO: a route that changes its route targets is not followed, and
-	 * what is tracked is what is selected, not what is announced.
-	 *
-	 * This hook is called from the selection of the best path, with the
-	 * best path as it was and as it is. Only a best path that appears and
-	 * one that goes away are counted here, so:
-	 *
-	 * - When a peer sends a route again with other route targets, the
-	 *   attributes of its path are replaced in place: see "Update to new
-	 *   attribute" in bgp_update(). If it is the best path, this is
-	 *   called with it as both the old and the new one, and it has the
-	 *   new route targets; the old ones are gone by then, nothing tells
-	 *   which counts to take down, and the call is ignored. The peer is
-	 *   left with the old route targets, and the counts that are taken
-	 *   down when the route is withdrawn are the ones of the new route
-	 *   targets. To remember what was counted for each path would be
-	 *   enough to handle it here.
-	 *
-	 * - When the best path goes from a peer to another, neither is
-	 *   updated.
-	 *
-	 * - A peer is seen with the route targets of its routes that are the
-	 *   best path only: not with the ones of a route that loses to the
-	 *   same route from another peer.
-	 *
-	 * To track what each peer announces, the paths are to be counted as
-	 * they are added and removed, which the hook bgp_snmp_update_stats
-	 * tells, and a new hook is needed in bgp_update() where the attributes
-	 * are replaced, with the old and the new ones: no hook is called
-	 * there once they are.
-	 */
-	is_announce = (new_route != NULL && old_route == NULL);
-	if (!is_announce && !(old_route != NULL && new_route == NULL))
-		return 0;
+	if (!table || table->afi != AFI_L2VPN || table->safi != SAFI_EVPN)
+		return false;
 
-	pfx = bgp_dest_get_prefix(bn);
-	evp = (const struct prefix_evpn *)pfx;
-
-	/* Only track type-5 (IP prefix) routes */
-	if (evp->prefix.route_type != BGP_EVPN_IP_PREFIX_ROUTE)
-		return 0;
-
-	route = is_announce ? new_route : old_route;
+	if (pi->sub_type != BGP_ROUTE_NORMAL || !pi->peer || !pi->attr)
+		return false;
 
 	/* Skip self-originated */
-	if (route->peer == bgp->peer_self)
-		return 0;
+	if (pi->peer == pi->peer->bgp->peer_self)
+		return false;
 
-	if (!route->attr)
-		return 0;
+	evp = (const struct prefix_evpn *)bgp_dest_get_prefix(dest);
 
-	ecom = bgp_attr_get_ecommunity(route->attr);
-	if (!ecom)
-		return 0;
+	return evp->prefix.route_type == BGP_EVPN_IP_PREFIX_ROUTE;
+}
 
-	entry = peer_rt_lookup(route->peer, is_announce);
+/* Count a route of a peer for each of its route targets, or no longer */
+static void rt_tracker_count(struct peer *peer, const struct ecommunity *ecom, bool is_announce)
+{
+	struct peer_rt_entry *entry;
+	uint32_t i;
+
+	if (!ecom || !ecom->size)
+		return;
+
+	entry = peer_rt_lookup(peer, is_announce);
 	if (!entry)
-		return 0;
+		return;
 
 	/* Walk all extended communities, process each RT */
 	for (i = 0; i < ecom->size; i++) {
@@ -547,39 +526,53 @@ static int rt_tracker_route_update(struct bgp *bgp, afi_t afi, safi_t safi,
 		if (!parse_rt_from_ecom_val(pnt, &rt))
 			continue;
 
-		rt_tracker_process_rt(entry, route->peer, &rt, is_announce);
+		rt_tracker_process_rt(entry, peer, &rt, is_announce);
 	}
+
+	/* A peer is tracked as long as it has a route with a route target */
+	if (!entry->vpc_count && !entry->gen_count) {
+		hash_release(peer_rt_hash, entry);
+		peer_rt_entry_free(entry, true);
+	}
+}
+
+/* Hook bgp_snmp_update_stats: a path is added to a table, or removed from it */
+static int rt_tracker_path_update(struct bgp_dest *dest, struct bgp_path_info *pi, bool added)
+{
+	if (!rt_tracker_path_is_tracked(dest, pi))
+		return 0;
+
+	rt_tracker_count(pi->peer, bgp_attr_get_ecommunity(pi->attr), added);
 
 	return 0;
 }
 
-/* ===================================================================
- * Hook: peer_status_changed — cleanup on peer down
- * =================================================================== */
-
-static int rt_tracker_peer_status(struct peer *peer)
+/*
+ * Hook bgp_path_attr_change: a peer sends a route again with other
+ * attributes, and they replace the ones of its path, which is neither removed
+ * nor added. The path has the old ones still.
+ */
+static int rt_tracker_path_attr_change(struct bgp_dest *dest, struct bgp_path_info *pi,
+				       struct attr *attr_new)
 {
-	struct peer_rt_entry *entry;
+	struct ecommunity *old_ecom, *new_ecom;
 
-	if (!peer_rt_hash)
+	if (!rt_tracker_path_is_tracked(dest, pi))
 		return 0;
 
-	/* Only act on peer going down */
-	if (peer_established(peer->connection))
+	old_ecom = bgp_attr_get_ecommunity(pi->attr);
+	new_ecom = bgp_attr_get_ecommunity(attr_new);
+
+	/* Both are interned: the same extended communities are one pointer */
+	if (old_ecom == new_ecom)
 		return 0;
 
-	entry = peer_rt_lookup(peer, false);
-	if (!entry)
-		return 0;
-
-	if (rt_tracker_debug) {
-		zlog_debug("RT-TRACKER: peer %s down, had %u VPC RTs, %u general RTs",
-			   peer->host, entry->vpc_count, entry->gen_count);
-	}
-
-	/* Remove from hash and free */
-	hash_release(peer_rt_hash, entry);
-	peer_rt_entry_free(entry);
+	/*
+	 * The new ones first, for a route target that is in both not to come
+	 * and go, and the peer with it if it has no other route.
+	 */
+	rt_tracker_count(pi->peer, new_ecom, true);
+	rt_tracker_count(pi->peer, old_ecom, false);
 
 	return 0;
 }
@@ -934,7 +927,12 @@ static int rt_tracker_late_init(struct event_loop *tm)
 
 static void rt_tracker_peer_free(struct hash_bucket *hb, void *arg)
 {
-	peer_rt_entry_free(hb->data);
+	/*
+	 * Not expected: the routes are all removed by now, and their peers
+	 * are no longer tracked. A peer that is left is not released: this
+	 * is too late for it to be freed.
+	 */
+	peer_rt_entry_free(hb->data, false);
 }
 
 static int rt_tracker_fini(void)
@@ -954,8 +952,8 @@ void bgp_rt_tracker_init(void)
 {
 	hook_register(frr_late_init, rt_tracker_late_init);
 	hook_register(frr_fini, rt_tracker_fini);
-	hook_register(bgp_route_update, rt_tracker_route_update);
-	hook_register(peer_status_changed, rt_tracker_peer_status);
+	hook_register(bgp_snmp_update_stats, rt_tracker_path_update);
+	hook_register(bgp_path_attr_change, rt_tracker_path_attr_change);
 
 	zlog_info("RT-TRACKER: initialized");
 }
