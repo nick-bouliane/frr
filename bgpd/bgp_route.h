@@ -783,6 +783,18 @@ DECLARE_HOOK(bgp_process,
 	      struct peer *peer, bool withdraw),
 	     (bgp, afi, safi, bn, peer, withdraw));
 
+/*
+ * called when a route that a peer sends again has other attributes than the
+ * ones of its path, before they are replaced: pi has the old ones still,
+ * attr_new is to replace them. The path is neither removed nor added, so that
+ * no other hook tells that its attributes are no longer what they were when
+ * it was added: bgp_process is called before it is known that they change,
+ * and bgp_route_update for the best path only.
+ */
+DECLARE_HOOK(bgp_path_attr_change,
+	     (struct bgp_dest *dest, struct bgp_path_info *pi, struct attr *attr_new),
+	     (dest, pi, attr_new));
+
 /* called when a route is updated in the rib */
 DECLARE_HOOK(bgp_route_update,
 	     (struct bgp *bgp, afi_t afi, safi_t safi, struct bgp_dest *bn,

@@ -247,6 +247,10 @@ DEFINE_HOOK(bgp_process,
 	     struct peer *peer, bool withdraw),
 	    (bgp, afi, safi, bn, peer, withdraw));
 
+DEFINE_HOOK(bgp_path_attr_change,
+	    (struct bgp_dest *dest, struct bgp_path_info *pi, struct attr *attr_new),
+	    (dest, pi, attr_new));
+
 /** Test if path is suppressed. */
 bool bgp_path_suppressed(struct bgp_path_info *pi)
 {
@@ -6426,6 +6430,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 		}
 
 		/* Update to new attribute.  */
+		hook_call(bgp_path_attr_change, dest, pi, attr_new);
 		bgp_attr_unintern_clear_reuse(attr, &pi->attr);
 		pi->attr = attr_new;
 
