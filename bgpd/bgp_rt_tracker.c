@@ -9,6 +9,9 @@
  *   - VPC RTs:     local-admin >= vpc_threshold (default 1001)
  *   - General RTs: local-admin <  vpc_threshold
  *
+ * The same is kept by route target, to tell which peers announce one: see
+ * "show rt-tracker rt".
+ *
  * Copyright (C) 2026 Nick Bouliane
  */
 
@@ -20,6 +23,8 @@
 #include "vty.h"
 #include "hash.h"
 #include "jhash.h"
+#include "typesafe.h"
+#include "sockunion.h"
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_rt_tracker.h"
@@ -36,6 +41,8 @@
 DEFINE_MGROUP(RT_TRACKER, "RT Tracker");
 DEFINE_MTYPE_STATIC(RT_TRACKER, RT_TRACKER_ENTRY, "RT tracker peer entry");
 DEFINE_MTYPE_STATIC(RT_TRACKER, RT_TRACKER_SLOTS, "RT tracker RT slots");
+DEFINE_MTYPE_STATIC(RT_TRACKER, RT_TRACKER_RT, "RT tracker route target");
+DEFINE_MTYPE_STATIC(RT_TRACKER, RT_TRACKER_RT_PEER, "RT tracker route target peer");
 
 /* ===================================================================
  * Configuration
@@ -49,9 +56,23 @@ static bool rt_tracker_cli_installed;
  * Data Structures
  * =================================================================== */
 
+/*
+ * A route target. What is before the colon, the global administrator, is an
+ * AS number or an IPv4 address, in host byte order; the type tells which, it
+ * is how the route target is encoded: ECOMMUNITY_ENCODE_AS, _IP or _AS4. What
+ * is after the colon is the local administrator.
+ */
+struct rt_key {
+	uint32_t local_admin;	/* e.g. 1002 */
+	uint32_t global_admin;	/* e.g. 182 */
+	uint8_t type;
+};
+
+/* "255.255.255.255:65535", "65535:4294967295" */
+#define RT_KEY_STRLEN 24
+
 struct rt_slot {
-	uint32_t rt_local_admin;	/* e.g. 1002 */
-	uint32_t rt_global_admin;	/* e.g. 182 (AS or IP-derived) */
+	struct rt_key rt;
 	uint32_t refcount;		/* number of routes carrying this RT */
 };
 
@@ -59,19 +80,70 @@ struct peer_rt_entry {
 	struct peer *peer;
 
 	/* VPC RTs (local-admin >= vpc_threshold) */
-	uint16_t vpc_count;
-	uint16_t vpc_alloc;
+	uint32_t vpc_count;
+	uint32_t vpc_alloc;
 	struct rt_slot *vpc_rts;
 
 	/* General RTs (local-admin < vpc_threshold) */
-	uint16_t gen_count;
-	uint16_t gen_alloc;
+	uint32_t gen_count;
+	uint32_t gen_alloc;
 	struct rt_slot *gen_rts;
 
 	time_t first_seen;
 };
 
 static struct hash *peer_rt_hash;
+
+/*
+ * The index by route target: for each route target that a peer has a slot
+ * for, the peers that have one. It is what the slots of the peers tell, the
+ * other way around: a peer is added to a route target when it gets a slot for
+ * it, and removed from it when the slot is.
+ *
+ * The route targets are sorted by local administrator first, so that the ones
+ * that have the same, whatever is before the colon, follow each other.
+ */
+PREDECL_RBTREE_UNIQ(rt_node_peers);
+PREDECL_RBTREE_UNIQ(rt_nodes);
+
+struct rt_node_peer {
+	struct rt_node_peers_item item;
+	struct peer_rt_entry *entry;
+};
+
+struct rt_node {
+	struct rt_nodes_item item;
+	struct rt_key rt;
+	struct rt_node_peers_head peers;
+};
+
+static int rt_key_cmp(const struct rt_key *a, const struct rt_key *b)
+{
+	if (a->local_admin != b->local_admin)
+		return a->local_admin < b->local_admin ? -1 : 1;
+	if (a->type != b->type)
+		return a->type < b->type ? -1 : 1;
+	if (a->global_admin != b->global_admin)
+		return a->global_admin < b->global_admin ? -1 : 1;
+	return 0;
+}
+
+static int rt_node_peer_cmp(const struct rt_node_peer *a, const struct rt_node_peer *b)
+{
+	if (a->entry != b->entry)
+		return a->entry < b->entry ? -1 : 1;
+	return 0;
+}
+
+static int rt_node_cmp(const struct rt_node *a, const struct rt_node *b)
+{
+	return rt_key_cmp(&a->rt, &b->rt);
+}
+
+DECLARE_RBTREE_UNIQ(rt_node_peers, struct rt_node_peer, item, rt_node_peer_cmp);
+DECLARE_RBTREE_UNIQ(rt_nodes, struct rt_node, item, rt_node_cmp);
+
+static struct rt_nodes_head rt_index;
 
 /* ===================================================================
  * Hash helpers
@@ -114,35 +186,99 @@ static struct peer_rt_entry *peer_rt_lookup(struct peer *peer, bool create)
 }
 
 /* ===================================================================
+ * Index by route target
+ * =================================================================== */
+
+static const char *rt_key2str(const struct rt_key *rt, char *buf, size_t len)
+{
+	if (rt->type == ECOMMUNITY_ENCODE_IP) {
+		struct in_addr ip = { .s_addr = htonl(rt->global_admin) };
+
+		snprintfrr(buf, len, "%pI4:%u", &ip, rt->local_admin);
+	} else {
+		snprintfrr(buf, len, "%u:%u", rt->global_admin, rt->local_admin);
+	}
+
+	return buf;
+}
+
+static void rt_index_add_peer(const struct rt_key *rt, struct peer_rt_entry *entry)
+{
+	struct rt_node node_ref = { .rt = *rt };
+	struct rt_node *node;
+	struct rt_node_peer *np;
+
+	node = rt_nodes_find(&rt_index, &node_ref);
+	if (!node) {
+		node = XCALLOC(MTYPE_RT_TRACKER_RT, sizeof(*node));
+		node->rt = *rt;
+		rt_node_peers_init(&node->peers);
+		rt_nodes_add(&rt_index, node);
+	}
+
+	np = XCALLOC(MTYPE_RT_TRACKER_RT_PEER, sizeof(*np));
+	np->entry = entry;
+
+	/* Not expected: a peer has one slot at most for a route target */
+	if (rt_node_peers_add(&node->peers, np))
+		XFREE(MTYPE_RT_TRACKER_RT_PEER, np);
+}
+
+static void rt_index_del_peer(const struct rt_key *rt, struct peer_rt_entry *entry)
+{
+	struct rt_node node_ref = { .rt = *rt };
+	struct rt_node_peer np_ref = { .entry = entry };
+	struct rt_node *node;
+	struct rt_node_peer *np;
+
+	node = rt_nodes_find(&rt_index, &node_ref);
+	if (!node)
+		return;
+
+	np = rt_node_peers_find(&node->peers, &np_ref);
+	if (np) {
+		rt_node_peers_del(&node->peers, np);
+		XFREE(MTYPE_RT_TRACKER_RT_PEER, np);
+	}
+
+	if (!rt_node_peers_count(&node->peers)) {
+		rt_nodes_del(&rt_index, node);
+		rt_node_peers_fini(&node->peers);
+		XFREE(MTYPE_RT_TRACKER_RT, node);
+	}
+}
+
+/* ===================================================================
  * Sorted RT slot array operations (binary search + insert)
  * =================================================================== */
 
-static struct rt_slot *rt_slot_find(struct rt_slot *slots, uint16_t count,
-				    uint32_t rt_local_admin, int *pos)
+static struct rt_slot *rt_slot_find(struct rt_slot *slots, uint32_t count,
+				    const struct rt_key *rt, uint32_t *pos)
 {
-	int lo = 0, hi = count - 1;
+	uint32_t lo = 0, hi = count;
 
-	while (lo <= hi) {
-		int mid = (lo + hi) / 2;
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		int cmp = rt_key_cmp(&slots[mid].rt, rt);
 
-		if (slots[mid].rt_local_admin == rt_local_admin) {
+		if (cmp == 0) {
 			if (pos)
 				*pos = mid;
 			return &slots[mid];
 		}
-		if (slots[mid].rt_local_admin < rt_local_admin)
+		if (cmp < 0)
 			lo = mid + 1;
 		else
-			hi = mid - 1;
+			hi = mid;
 	}
 	if (pos)
 		*pos = lo;
 	return NULL;
 }
 
-static void rt_slot_insert(struct rt_slot **slots, uint16_t *count,
-			   uint16_t *alloc, int pos, uint32_t rt_local_admin,
-			   uint32_t rt_global_admin)
+static void rt_slot_insert(struct rt_slot **slots, uint32_t *count,
+			   uint32_t *alloc, uint32_t pos,
+			   const struct rt_key *rt)
 {
 	if (*count >= *alloc) {
 		*alloc = *alloc ? *alloc * 2 : 4;
@@ -155,18 +291,67 @@ static void rt_slot_insert(struct rt_slot **slots, uint16_t *count,
 		memmove(&(*slots)[pos + 1], &(*slots)[pos],
 			(*count - pos) * sizeof(struct rt_slot));
 
-	(*slots)[pos].rt_local_admin = rt_local_admin;
-	(*slots)[pos].rt_global_admin = rt_global_admin;
+	(*slots)[pos].rt = *rt;
 	(*slots)[pos].refcount = 1;
 	(*count)++;
 }
 
-static void rt_slot_remove(struct rt_slot *slots, uint16_t *count, int pos)
+static void rt_slot_remove(struct rt_slot *slots, uint32_t *count, uint32_t pos)
 {
 	if (pos < *count - 1)
 		memmove(&slots[pos], &slots[pos + 1],
 			(*count - pos - 1) * sizeof(struct rt_slot));
 	(*count)--;
+}
+
+/*
+ * The slot of a peer for a route target, and which of its two arrays it is
+ * in. Without one, where it is to be put.
+ *
+ * It is looked for in the other array too: the threshold may not be what it
+ * was when the slot was put where it is, and a peer is to have one slot at
+ * most for a route target, as the index by route target has it once.
+ */
+static struct rt_slot *peer_rt_slot_find(struct peer_rt_entry *entry, const struct rt_key *rt,
+					 bool *vpc, uint32_t *pos)
+{
+	bool want_vpc = (rt->local_admin >= rt_tracker_vpc_threshold);
+	struct rt_slot *slot;
+	uint32_t other_pos;
+
+	*vpc = want_vpc;
+	if (want_vpc)
+		slot = rt_slot_find(entry->vpc_rts, entry->vpc_count, rt, pos);
+	else
+		slot = rt_slot_find(entry->gen_rts, entry->gen_count, rt, pos);
+	if (slot)
+		return slot;
+
+	if (want_vpc)
+		slot = rt_slot_find(entry->gen_rts, entry->gen_count, rt, &other_pos);
+	else
+		slot = rt_slot_find(entry->vpc_rts, entry->vpc_count, rt, &other_pos);
+	if (slot) {
+		*vpc = !want_vpc;
+		*pos = other_pos;
+	}
+
+	return slot;
+}
+
+/* The peer is no longer tracked: out of the index, and freed */
+static void peer_rt_entry_free(struct peer_rt_entry *entry)
+{
+	uint32_t i;
+
+	for (i = 0; i < entry->vpc_count; i++)
+		rt_index_del_peer(&entry->vpc_rts[i].rt, entry);
+	for (i = 0; i < entry->gen_count; i++)
+		rt_index_del_peer(&entry->gen_rts[i].rt, entry);
+
+	XFREE(MTYPE_RT_TRACKER_SLOTS, entry->vpc_rts);
+	XFREE(MTYPE_RT_TRACKER_SLOTS, entry->gen_rts);
+	XFREE(MTYPE_RT_TRACKER_ENTRY, entry);
 }
 
 /* ===================================================================
@@ -182,18 +367,15 @@ static void rt_slot_remove(struct rt_slot *slots, uint16_t *count, int pos)
  *   - local_admin:  the numeric value (the VNI-related part)
  * =================================================================== */
 
-struct rt_parsed {
-	uint32_t global_admin;
-	uint32_t local_admin;
-};
-
-static bool parse_rt_from_ecom_val(const uint8_t *pnt, struct rt_parsed *out)
+static bool parse_rt_from_ecom_val(const uint8_t *pnt, struct rt_key *out)
 {
 	uint8_t type = pnt[0] & ~ECOMMUNITY_FLAG_NON_TRANSITIVE;
 	uint8_t sub_type = pnt[1];
 
 	if (sub_type != ECOMMUNITY_ROUTE_TARGET)
 		return false;
+
+	out->type = type;
 
 	switch (type) {
 	case ECOMMUNITY_ENCODE_AS:
@@ -224,16 +406,20 @@ static bool parse_rt_from_ecom_val(const uint8_t *pnt, struct rt_parsed *out)
 
 static void rt_tracker_process_rt(struct peer_rt_entry *entry,
 				  struct peer *peer,
-				  const struct rt_parsed *rt,
+				  const struct rt_key *rt,
 				  bool is_announce)
 {
 	struct rt_slot **slots;
-	uint16_t *count, *alloc;
+	uint32_t *count, *alloc;
 	const char *bucket_name;
+	char buf[RT_KEY_STRLEN];
 	struct rt_slot *slot;
-	int pos;
+	uint32_t pos;
+	bool vpc;
 
-	if (rt->local_admin >= rt_tracker_vpc_threshold) {
+	slot = peer_rt_slot_find(entry, rt, &vpc, &pos);
+
+	if (vpc) {
 		slots = &entry->vpc_rts;
 		count = &entry->vpc_count;
 		alloc = &entry->vpc_alloc;
@@ -245,19 +431,15 @@ static void rt_tracker_process_rt(struct peer_rt_entry *entry,
 		bucket_name = "general";
 	}
 
-	slot = rt_slot_find(*slots, *count, rt->local_admin, &pos);
-
 	if (is_announce) {
 		if (slot) {
 			slot->refcount++;
 		} else {
-			rt_slot_insert(slots, count, alloc, pos,
-				       rt->local_admin, rt->global_admin);
+			rt_slot_insert(slots, count, alloc, pos, rt);
+			rt_index_add_peer(rt, entry);
 			if (rt_tracker_debug)
-				zlog_debug("RT-TRACKER: peer %s joined %s RT %u:%u",
-					   peer->host, bucket_name,
-					   rt->global_admin,
-					   rt->local_admin);
+				zlog_debug("RT-TRACKER: peer %s joined %s RT %s", peer->host,
+					   bucket_name, rt_key2str(rt, buf, sizeof(buf)));
 		}
 	} else {
 		/* withdraw */
@@ -266,11 +448,10 @@ static void rt_tracker_process_rt(struct peer_rt_entry *entry,
 		slot->refcount--;
 		if (slot->refcount == 0) {
 			if (rt_tracker_debug)
-				zlog_debug("RT-TRACKER: peer %s left %s RT %u:%u",
-					   peer->host, bucket_name,
-					   rt->global_admin,
-					   rt->local_admin);
+				zlog_debug("RT-TRACKER: peer %s left %s RT %s", peer->host,
+					   bucket_name, rt_key2str(rt, buf, sizeof(buf)));
 			rt_slot_remove(*slots, count, pos);
+			rt_index_del_peer(rt, entry);
 		}
 	}
 }
@@ -298,6 +479,38 @@ static int rt_tracker_route_update(struct bgp *bgp, afi_t afi, safi_t safi,
 	if (!peer_rt_hash)
 		return 0;
 
+	/*
+	 * TODO: a route that changes its route targets is not followed, and
+	 * what is tracked is what is selected, not what is announced.
+	 *
+	 * This hook is called from the selection of the best path, with the
+	 * best path as it was and as it is. Only a best path that appears and
+	 * one that goes away are counted here, so:
+	 *
+	 * - When a peer sends a route again with other route targets, the
+	 *   attributes of its path are replaced in place: see "Update to new
+	 *   attribute" in bgp_update(). If it is the best path, this is
+	 *   called with it as both the old and the new one, and it has the
+	 *   new route targets; the old ones are gone by then, nothing tells
+	 *   which counts to take down, and the call is ignored. The peer is
+	 *   left with the old route targets, and the counts that are taken
+	 *   down when the route is withdrawn are the ones of the new route
+	 *   targets. To remember what was counted for each path would be
+	 *   enough to handle it here.
+	 *
+	 * - When the best path goes from a peer to another, neither is
+	 *   updated.
+	 *
+	 * - A peer is seen with the route targets of its routes that are the
+	 *   best path only: not with the ones of a route that loses to the
+	 *   same route from another peer.
+	 *
+	 * To track what each peer announces, the paths are to be counted as
+	 * they are added and removed, which the hook bgp_snmp_update_stats
+	 * tells, and a new hook is needed in bgp_update() where the attributes
+	 * are replaced, with the old and the new ones: no hook is called
+	 * there once they are.
+	 */
 	is_announce = (new_route != NULL && old_route == NULL);
 	if (!is_announce && !(old_route != NULL && new_route == NULL))
 		return 0;
@@ -329,7 +542,7 @@ static int rt_tracker_route_update(struct bgp *bgp, afi_t afi, safi_t safi,
 	/* Walk all extended communities, process each RT */
 	for (i = 0; i < ecom->size; i++) {
 		const uint8_t *pnt = ecom->val + (i * ecom->unit_size);
-		struct rt_parsed rt;
+		struct rt_key rt;
 
 		if (!parse_rt_from_ecom_val(pnt, &rt))
 			continue;
@@ -366,9 +579,7 @@ static int rt_tracker_peer_status(struct peer *peer)
 
 	/* Remove from hash and free */
 	hash_release(peer_rt_hash, entry);
-	XFREE(MTYPE_RT_TRACKER_SLOTS, entry->vpc_rts);
-	XFREE(MTYPE_RT_TRACKER_SLOTS, entry->gen_rts);
-	XFREE(MTYPE_RT_TRACKER_ENTRY, entry);
+	peer_rt_entry_free(entry);
 
 	return 0;
 }
@@ -381,7 +592,8 @@ static void rt_tracker_show_entry(struct vty *vty, struct peer_rt_entry *entry,
 				  bool detail)
 {
 	char uptime[BGP_UPTIME_LEN];
-	uint16_t i;
+	char buf[RT_KEY_STRLEN];
+	uint32_t i;
 
 	peer_uptime(entry->first_seen, uptime, sizeof(uptime), false, NULL);
 
@@ -393,13 +605,9 @@ static void rt_tracker_show_entry(struct vty *vty, struct peer_rt_entry *entry,
 		for (i = 0; i < entry->vpc_count; i++) {
 			struct rt_slot *s = &entry->vpc_rts[i];
 
+			vty_out(vty, " %s", rt_key2str(&s->rt, buf, sizeof(buf)));
 			if (detail)
-				vty_out(vty, " %u:%u(%u routes)",
-					s->rt_global_admin, s->rt_local_admin,
-					s->refcount);
-			else
-				vty_out(vty, " %u:%u", s->rt_global_admin,
-					s->rt_local_admin);
+				vty_out(vty, "(%u routes)", s->refcount);
 		}
 		vty_out(vty, "\n");
 	}
@@ -409,13 +617,9 @@ static void rt_tracker_show_entry(struct vty *vty, struct peer_rt_entry *entry,
 		for (i = 0; i < entry->gen_count; i++) {
 			struct rt_slot *s = &entry->gen_rts[i];
 
+			vty_out(vty, " %s", rt_key2str(&s->rt, buf, sizeof(buf)));
 			if (detail)
-				vty_out(vty, " %u:%u(%u routes)",
-					s->rt_global_admin, s->rt_local_admin,
-					s->refcount);
-			else
-				vty_out(vty, " %u:%u", s->rt_global_admin,
-					s->rt_local_admin);
+				vty_out(vty, "(%u routes)", s->refcount);
 		}
 		vty_out(vty, "\n");
 	}
@@ -521,6 +725,152 @@ DEFPY(show_rt_tracker_peer,
 	return CMD_SUCCESS;
 }
 
+/*
+ * The route target that a command was given: "A.B.C.D:MN", "AA:NN", or "*:NN"
+ * for any route target that has NN after the colon, as "route-target import"
+ * and "show bgp l2vpn evpn rt" have it. With a wildcard, the local
+ * administrator only is set.
+ */
+static bool rt_tracker_str2rt(const char *str, struct rt_key *rt, bool *wildcard)
+{
+	char buf[64];
+	struct ecommunity *ecom;
+	bool ok;
+
+	*wildcard = (str[0] == '*');
+
+	/* Nothing after the colon is parsed as 0, which was not asked for */
+	if (*wildcard && (str[1] != ':' || !isdigit((unsigned char)str[2])))
+		return false;
+
+	/* A number without a colon is parsed as "0:0", which was not asked for */
+	if (!strchr(str, ':'))
+		return false;
+
+	if (strlcpy(buf, str, sizeof(buf)) >= sizeof(buf))
+		return false;
+
+	/* Parsed as "0:NN", to keep the number */
+	if (*wildcard)
+		buf[0] = '0';
+
+	ecom = ecommunity_str2com(buf, ECOMMUNITY_ROUTE_TARGET, 0);
+	if (!ecom)
+		return false;
+
+	ok = (ecom->size == 1 && ecom->unit_size == ECOMMUNITY_SIZE &&
+	      parse_rt_from_ecom_val(ecom->val, rt));
+	ecommunity_free(&ecom);
+
+	return ok;
+}
+
+/* By address, which is what is displayed for most peers */
+static int rt_tracker_show_peer_cmp(const void *a, const void *b)
+{
+	const struct peer *pa = (*(struct rt_node_peer *const *)a)->entry->peer;
+	const struct peer *pb = (*(struct rt_node_peer *const *)b)->entry->peer;
+	int ret;
+
+	ret = sockunion_cmp(&pa->connection->su, &pb->connection->su);
+	if (ret)
+		return ret;
+
+	return strcmp(pa->host, pb->host);
+}
+
+static void rt_tracker_show_rt_node(struct vty *vty, struct rt_node *node, bool detail)
+{
+	size_t count = rt_node_peers_count(&node->peers);
+	struct rt_node_peer **sorted;
+	struct rt_node_peer *np;
+	char buf[RT_KEY_STRLEN];
+	size_t i = 0;
+
+	vty_out(vty, "Route target %s, peers: %zu\n", rt_key2str(&node->rt, buf, sizeof(buf)),
+		count);
+
+	sorted = XCALLOC(MTYPE_TMP, count * sizeof(*sorted));
+	frr_each (rt_node_peers, &node->peers, np)
+		sorted[i++] = np;
+	qsort(sorted, count, sizeof(*sorted), rt_tracker_show_peer_cmp);
+
+	for (i = 0; i < count; i++) {
+		struct peer_rt_entry *entry = sorted[i]->entry;
+		struct rt_slot *slot;
+		uint32_t pos;
+		bool vpc;
+
+		vty_out(vty, "  %s", entry->peer->host);
+		if (entry->peer->hostname)
+			vty_out(vty, " (%s)", entry->peer->hostname);
+		if (detail) {
+			slot = peer_rt_slot_find(entry, &node->rt, &vpc, &pos);
+			vty_out(vty, ", routes: %u", slot ? slot->refcount : 0);
+		}
+		vty_out(vty, "\n");
+	}
+
+	XFREE(MTYPE_TMP, sorted);
+}
+
+DEFPY(show_rt_tracker_rt,
+      show_rt_tracker_rt_cmd,
+      "show rt-tracker rt RT$rt_str [detail$detail]",
+      SHOW_STR
+      "Per-peer Route Target tracker\n"
+      "Show the peers that are tracked with a route target\n"
+      "Route target (A.B.C.D:MN|AA:NN|AA:NNNNNN|*:NN|*:NNNNNN)\n"
+      "Show route counts per peer\n")
+{
+	struct rt_node ref = {};
+	struct rt_node *node;
+	uint32_t count = 0;
+	bool wildcard;
+
+	if (!peer_rt_hash) {
+		vty_out(vty, "RT tracker not initialized\n");
+		return CMD_SUCCESS;
+	}
+
+	if (!rt_tracker_str2rt(rt_str, &ref.rt, &wildcard)) {
+		vty_out(vty, "%% Malformed Route Target\n");
+		return CMD_WARNING;
+	}
+
+	if (wildcard) {
+		/*
+		 * The route targets that have this local administrator
+		 * follow each other, from the lowest type and global
+		 * administrator, which are 0.
+		 */
+		uint32_t local_admin = ref.rt.local_admin;
+
+		ref.rt.type = 0;
+		ref.rt.global_admin = 0;
+
+		for (node = rt_nodes_find_gteq(&rt_index, &ref);
+		     node && node->rt.local_admin == local_admin;
+		     node = rt_nodes_next(&rt_index, node)) {
+			rt_tracker_show_rt_node(vty, node, !!detail);
+			count++;
+		}
+	} else {
+		node = rt_nodes_find(&rt_index, &ref);
+		if (node) {
+			rt_tracker_show_rt_node(vty, node, !!detail);
+			count++;
+		}
+	}
+
+	if (!count)
+		vty_out(vty, "No peer is tracked with route target %s\n", rt_str);
+	else if (wildcard)
+		vty_out(vty, "Total: %u route targets\n", count);
+
+	return CMD_SUCCESS;
+}
+
 /* ===================================================================
  * Debug and configuration commands
  * =================================================================== */
@@ -562,12 +912,14 @@ DEFPY(rt_tracker_vpc_threshold_cmd,
 
 static int rt_tracker_late_init(struct event_loop *tm)
 {
+	rt_nodes_init(&rt_index);
 	peer_rt_hash = hash_create(peer_rt_hash_key, peer_rt_hash_cmp,
 				   "RT Tracker peer hash");
 
 	if (!rt_tracker_cli_installed) {
 		install_element(VIEW_NODE, &show_rt_tracker_cmd);
 		install_element(VIEW_NODE, &show_rt_tracker_peer_cmd);
+		install_element(VIEW_NODE, &show_rt_tracker_rt_cmd);
 		install_element(ENABLE_NODE, &rt_tracker_debug_cmd_cmd);
 		install_element(CONFIG_NODE, &rt_tracker_debug_cmd_cmd);
 		install_element(CONFIG_NODE, &rt_tracker_vpc_threshold_cmd_cmd);
@@ -582,11 +934,7 @@ static int rt_tracker_late_init(struct event_loop *tm)
 
 static void rt_tracker_peer_free(struct hash_bucket *hb, void *arg)
 {
-	struct peer_rt_entry *entry = hb->data;
-
-	XFREE(MTYPE_RT_TRACKER_SLOTS, entry->vpc_rts);
-	XFREE(MTYPE_RT_TRACKER_SLOTS, entry->gen_rts);
-	XFREE(MTYPE_RT_TRACKER_ENTRY, entry);
+	peer_rt_entry_free(hb->data);
 }
 
 static int rt_tracker_fini(void)
@@ -594,6 +942,7 @@ static int rt_tracker_fini(void)
 	if (peer_rt_hash) {
 		hash_iterate(peer_rt_hash, rt_tracker_peer_free, NULL);
 		hash_clean_and_free(&peer_rt_hash, NULL);
+		rt_nodes_fini(&rt_index);
 	}
 
 	zlog_info("RT-TRACKER: module unloaded");
