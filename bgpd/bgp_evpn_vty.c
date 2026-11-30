@@ -2110,8 +2110,13 @@ DEFUN(show_bgp_l2vpn_evpn_rt,
 		return CMD_WARNING;
 	}
 
-	ret = bgp_show_ethernet_vpn(vty, NULL, show_type, ecom, SHOW_DISPLAY_STANDARD,
-				    use_json(argc, argv));
+	/*
+	 * In a show worker when it can be, see bgp_show_fork_run(): this
+	 * walks all of the table. The worker has its own copy of the route
+	 * target, which is not needed here once it is forked.
+	 */
+	ret = bgp_show_ethernet_vpn_forked(vty, NULL, show_type, ecom, SHOW_DISPLAY_STANDARD,
+					   use_json(argc, argv));
 
 	ecommunity_free(&ecom);
 	return ret;
