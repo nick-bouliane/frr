@@ -1238,6 +1238,39 @@ Networks
    routes if they aren't present in their IGP routing tables; `bgpd`
    doesn't care about IGP routes when announcing its routes.
 
+.. clicmd:: network A.B.C.D/M startup-delay (1-3600)
+
+.. clicmd:: network X:X::X:X/M startup-delay (1-3600)
+
+   Originate the network only once `bgpd` has been running for this number
+   of seconds. Until then the network is not in the BGP table at all: it is
+   not announced to the neighbors and, when it is in a VRF, it is not
+   advertised in EVPN either.
+
+   This is for an address that attracts traffic, an anycast address announced
+   by several routers for example, on a router that needs time after a start
+   before it can forward that traffic: time to establish its sessions, to
+   receive the routes of its neighbors and to install them. The other networks
+   are announced as usual.
+
+   .. code-block:: frr
+
+      router bgp 65001 vrf blue
+       address-family ipv4 unicast
+        network 192.0.2.1/32 startup-delay 300
+       exit-address-family
+
+   The delay is counted from the start of the `bgpd` process, not from the
+   time the command is entered and not from the time a session is
+   established, and it applies one time: after it a network is originated at
+   once, also one that is configured later. A restart of `bgpd` applies it
+   again. The value can be combined with the other options of the command.
+
+.. clicmd:: show bgp network startup-delay [json]
+
+   Display the networks that have a startup delay, in all the BGP instances,
+   and for each one whether it still waits and for how long.
+
 
 .. clicmd:: bgp network import-check
 

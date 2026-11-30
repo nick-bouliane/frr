@@ -402,6 +402,15 @@ struct bgp_static {
 	/* Backdoor configuration.  */
 	int backdoor;
 
+	/*
+	 * The network is originated only once bgpd has been running for this
+	 * number of seconds, zero when the network has no startup delay.
+	 */
+	uint32_t startup_delay;
+
+	/* The network is held, it waits for the end of its startup delay. */
+	bool startup_delay_wait;
+
 	/* Label index configuration; applies to LU prefixes. */
 	uint32_t label_index;
 #define BGP_INVALID_LABEL_INDEX   0xFFFFFFFF

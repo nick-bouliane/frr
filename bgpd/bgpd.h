@@ -772,6 +772,9 @@ struct bgp {
 	/* start-up timer on only once at the beginning */
 	struct event *t_startup;
 
+	/* End of the startup delay of the networks that wait for it */
+	struct event *t_static_startup_delay;
+
 	struct event *clearing_end;
 
 	uint32_t v_maxmed_onstartup; /* Duration of max-med on start-up */

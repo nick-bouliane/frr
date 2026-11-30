@@ -8486,6 +8486,80 @@ static void bgp_static_free(struct bgp_static *bgp_static)
 	XFREE(MTYPE_BGP_STATIC, bgp_static);
 }
 
+/*
+ * The startup delay of a network, "network ... startup-delay (1-3600)": the
+ * network is not originated before bgpd has been running for this number of
+ * seconds. Every origination of a network goes through bgp_static_update(), it
+ * is the place where the network is held. A timer of the instance originates
+ * the networks at the end of their delay.
+ */
+static void bgp_static_startup_delay_expire(struct event *event)
+{
+	struct bgp *bgp = EVENT_ARG(event);
+	struct bgp_static *bgp_static;
+	const struct prefix *p;
+	struct bgp_dest *dest;
+	afi_t afi;
+	safi_t safi;
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		/* The networks of these address families have no startup delay */
+		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN)
+			continue;
+
+		for (dest = bgp_table_top(bgp->static_routes[afi][safi]); dest;
+		     dest = bgp_route_next(dest)) {
+			bgp_static = bgp_dest_get_bgp_static_info(dest);
+			if (!bgp_static || !bgp_static->startup_delay_wait)
+				continue;
+
+			/* A backdoor network is never originated */
+			if (bgp_static->backdoor) {
+				bgp_static->startup_delay_wait = false;
+				continue;
+			}
+
+			p = bgp_dest_get_prefix(dest);
+
+			/* Originate it, or hold it again when its delay is longer */
+			bgp_static_update(bgp, p, bgp_static, afi, safi);
+			if (!bgp_static->startup_delay_wait)
+				zlog_info("%s: network %pFX is originated, its startup delay of %u seconds is over",
+					  bgp->name_pretty, p, bgp_static->startup_delay);
+		}
+	}
+}
+
+/* Returns true when the network has to wait for the end of its startup delay */
+static bool bgp_static_startup_delay_hold(struct bgp *bgp, const struct prefix *p,
+					  struct bgp_static *bgp_static, afi_t afi, safi_t safi)
+{
+	time_t uptime = monotime(NULL) - bm->start_time;
+	uint32_t remain;
+
+	if (!bgp_static->startup_delay || uptime >= (time_t)bgp_static->startup_delay) {
+		bgp_static->startup_delay_wait = false;
+		return false;
+	}
+
+	remain = bgp_static->startup_delay - uptime;
+	bgp_static->startup_delay_wait = true;
+
+	/* The network may be there, when its delay was configured after it */
+	bgp_static_withdraw(bgp, p, afi, safi, &bgp_static->prd);
+
+	/* One timer per instance, it ends with the shortest delay */
+	if (bgp->t_static_startup_delay &&
+	    event_timer_remain_second(bgp->t_static_startup_delay) > remain)
+		event_cancel(&bgp->t_static_startup_delay);
+
+	if (!bgp->t_static_startup_delay)
+		event_add_timer(bm->master, bgp_static_startup_delay_expire, bgp, remain,
+				&bgp->t_static_startup_delay);
+
+	return true;
+}
+
 void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 		       struct bgp_static *bgp_static, afi_t afi, safi_t safi)
 {
@@ -8507,6 +8581,9 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 	uint8_t nh_length = IPV6_MAX_BYTELEN;
 
 	assert(bgp_static);
+
+	if (bgp_static_startup_delay_hold(bgp, p, bgp_static, afi, safi))
+		return;
 
 	if ((safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) &&
 	    bgp_static->label != MPLS_INVALID_LABEL)
@@ -8831,11 +8908,11 @@ void bgp_static_withdraw(struct bgp *bgp, const struct prefix *p, afi_t afi,
 
 /* Configure static BGP network.  When user don't run zebra, static
    route should be installed as valid.  */
-int bgp_static_set(struct vty *vty, bool negate, const char *ip_str,
-		   const char *rd_str, const char *label_str, afi_t afi,
-		   safi_t safi, const char *rmap, int backdoor,
-		   uint32_t label_index, int evpn_type, const char *esi,
-		   const char *gwip, const char *ethtag, const char *routermac)
+static int bgp_static_set_delay(struct vty *vty, bool negate, const char *ip_str,
+				const char *rd_str, const char *label_str, afi_t afi, safi_t safi,
+				const char *rmap, int backdoor, uint32_t label_index,
+				int evpn_type, const char *esi, const char *gwip,
+				const char *ethtag, const char *routermac, uint32_t startup_delay)
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	int ret;
@@ -8991,6 +9068,7 @@ int bgp_static_set(struct vty *vty, bool negate, const char *ip_str,
 				need_update = 1;
 
 			bgp_static->backdoor = backdoor;
+			bgp_static->startup_delay = startup_delay;
 
 			if (rmap) {
 				XFREE(MTYPE_ROUTE_MAP_NAME,
@@ -9016,6 +9094,7 @@ int bgp_static_set(struct vty *vty, bool negate, const char *ip_str,
 			/* New configuration. */
 			bgp_static = bgp_static_new();
 			bgp_static->backdoor = backdoor;
+			bgp_static->startup_delay = startup_delay;
 			bgp_static->valid = 0;
 			bgp_static->igpmetric = 0;
 			bgp_static->igpnexthop.s_addr = INADDR_ANY;
@@ -9071,6 +9150,17 @@ int bgp_static_set(struct vty *vty, bool negate, const char *ip_str,
 	}
 
 	return CMD_SUCCESS;
+}
+
+int bgp_static_set(struct vty *vty, bool negate, const char *ip_str,
+		   const char *rd_str, const char *label_str, afi_t afi,
+		   safi_t safi, const char *rmap, int backdoor,
+		   uint32_t label_index, int evpn_type, const char *esi,
+		   const char *gwip, const char *ethtag, const char *routermac)
+{
+	return bgp_static_set_delay(vty, negate, ip_str, rd_str, label_str, afi, safi, rmap,
+				    backdoor, label_index, evpn_type, esi, gwip, ethtag, routermac,
+				    0);
 }
 
 void bgp_static_add(struct bgp *bgp)
@@ -9339,7 +9429,7 @@ DEFPY(bgp_network,
 	"[no] network \
 	<A.B.C.D/M$prefix|A.B.C.D$address [mask A.B.C.D$netmask]> \
 	[{route-map RMAP_NAME$map_name|label-index (0-1048560)$label_index| \
-	backdoor$backdoor}]",
+	backdoor$backdoor|startup-delay (1-3600)$startup_delay}]",
 	NO_STR
 	"Specify a network to announce via BGP\n"
 	"IPv4 prefix\n"
@@ -9350,7 +9440,9 @@ DEFPY(bgp_network,
 	"Name of the route map\n"
 	"Label index to associate with the prefix\n"
 	"Label index value\n"
-	"Specify a BGP backdoor route\n")
+	"Specify a BGP backdoor route\n"
+	"Originate the network only after bgpd has been running for this long\n"
+	"Delay in seconds\n")
 {
 	char addr_prefix_str[BUFSIZ];
 
@@ -9366,32 +9458,125 @@ DEFPY(bgp_network,
 		}
 	}
 
-	return bgp_static_set(vty, no,
-			      address_str ? addr_prefix_str : prefix_str, NULL,
-			      NULL, AFI_IP, bgp_node_safi(vty), map_name,
-			      backdoor ? 1 : 0,
-			      label_index ? (uint32_t)label_index
-					  : BGP_INVALID_LABEL_INDEX,
-			      0, NULL, NULL, NULL, NULL);
+	return bgp_static_set_delay(vty, no, address_str ? addr_prefix_str : prefix_str, NULL,
+				    NULL, AFI_IP, bgp_node_safi(vty), map_name, backdoor ? 1 : 0,
+				    label_index ? (uint32_t)label_index : BGP_INVALID_LABEL_INDEX,
+				    0, NULL, NULL, NULL, NULL, startup_delay);
 }
 
 DEFPY(ipv6_bgp_network,
 	ipv6_bgp_network_cmd,
 	"[no] network X:X::X:X/M$prefix \
-	[{route-map RMAP_NAME$map_name|label-index (0-1048560)$label_index}]",
+	[{route-map RMAP_NAME$map_name|label-index (0-1048560)$label_index| \
+	startup-delay (1-3600)$startup_delay}]",
 	NO_STR
 	"Specify a network to announce via BGP\n"
 	"IPv6 prefix\n"
 	"Route-map to modify the attributes\n"
 	"Name of the route map\n"
 	"Label index to associate with the prefix\n"
-	"Label index value\n")
+	"Label index value\n"
+	"Originate the network only after bgpd has been running for this long\n"
+	"Delay in seconds\n")
 {
-	return bgp_static_set(vty, no, prefix_str, NULL, NULL, AFI_IP6,
-			      bgp_node_safi(vty), map_name, 0,
-			      label_index ? (uint32_t)label_index
-					  : BGP_INVALID_LABEL_INDEX,
-			      0, NULL, NULL, NULL, NULL);
+	return bgp_static_set_delay(vty, no, prefix_str, NULL, NULL, AFI_IP6, bgp_node_safi(vty),
+				    map_name, 0,
+				    label_index ? (uint32_t)label_index : BGP_INVALID_LABEL_INDEX,
+				    0, NULL, NULL, NULL, NULL, startup_delay);
+}
+
+DEFPY(show_bgp_network_startup_delay,
+      show_bgp_network_startup_delay_cmd,
+      "show bgp network startup-delay [json$uj]",
+      SHOW_STR
+      BGP_STR
+      "Networks configured to be announced\n"
+      "Networks with a startup delay\n"
+      JSON_STR)
+{
+	time_t uptime = monotime(NULL) - bm->start_time;
+	json_object *json = NULL;
+	json_object *json_bgp = NULL;
+	json_object *json_af = NULL;
+	json_object *json_net = NULL;
+	struct bgp_static *bgp_static;
+	const struct prefix *p;
+	struct listnode *node;
+	struct bgp_dest *dest;
+	const char *name;
+	uint32_t remain;
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	bool first;
+	bool wait;
+
+	if (uj)
+		json = json_object_new_object();
+
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp)) {
+		name = bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT ? VRF_DEFAULT_NAME : bgp->name;
+		json_bgp = NULL;
+
+		FOREACH_AFI_SAFI (afi, safi) {
+			/* The networks of these address families have no startup delay */
+			if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN)
+				continue;
+
+			json_af = NULL;
+			first = true;
+			for (dest = bgp_table_top(bgp->static_routes[afi][safi]); dest;
+			     dest = bgp_route_next(dest)) {
+				bgp_static = bgp_dest_get_bgp_static_info(dest);
+				if (!bgp_static || !bgp_static->startup_delay)
+					continue;
+
+				p = bgp_dest_get_prefix(dest);
+				wait = bgp_static->startup_delay_wait;
+				remain = 0;
+				if (wait && uptime < (time_t)bgp_static->startup_delay)
+					remain = bgp_static->startup_delay - uptime;
+
+				if (!uj) {
+					if (first)
+						vty_out(vty, "BGP instance %s, %s\n",
+							bgp->name_pretty,
+							get_afi_safi_str(afi, safi, false));
+					first = false;
+
+					vty_out(vty, "  %pFX startup-delay %u, ", p,
+						bgp_static->startup_delay);
+					if (wait)
+						vty_out(vty, "waiting, %u seconds left\n", remain);
+					else
+						vty_out(vty, "not waiting\n");
+					continue;
+				}
+
+				if (!json_bgp) {
+					json_bgp = json_object_new_object();
+					json_object_object_add(json, name, json_bgp);
+				}
+				if (!json_af) {
+					json_af = json_object_new_object();
+					json_object_object_add(json_bgp,
+							       get_afi_safi_str(afi, safi, true),
+							       json_af);
+				}
+				json_net = json_object_new_object();
+				json_object_int_add(json_net, "startupDelay",
+						    bgp_static->startup_delay);
+				json_object_boolean_add(json_net, "waiting", wait);
+				json_object_int_add(json_net, "remainingSeconds", remain);
+				json_object_object_addf(json_af, json_net, "%pFX", p);
+			}
+		}
+	}
+
+	if (uj)
+		vty_json(vty, json);
+
+	return CMD_SUCCESS;
 }
 
 static struct bgp_aggregate *bgp_aggregate_new(void)
@@ -19521,6 +19706,9 @@ void bgp_config_write_network(struct vty *vty, struct bgp *bgp, afi_t afi,
 		if (bgp_static->backdoor)
 			vty_out(vty, " backdoor");
 
+		if (bgp_static->startup_delay)
+			vty_out(vty, " startup-delay %u", bgp_static->startup_delay);
+
 		vty_out(vty, "\n");
 	}
 
@@ -19739,6 +19927,7 @@ void bgp_route_init(void)
 			&show_ip_bgp_vrf_afi_safi_routes_detailed_cmd);
 
 	install_element(VIEW_NODE, &show_bgp_listeners_cmd);
+	install_element(VIEW_NODE, &show_bgp_network_startup_delay_cmd);
 	install_element(VIEW_NODE, &show_bgp_peerhash_cmd);
 }
 
