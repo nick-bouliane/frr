@@ -40,6 +40,8 @@ struct pkat {
 static pthread_mutex_t *peerhash_mtx;
 static pthread_cond_t *peerhash_cond;
 static struct hash *peerhash;
+/* When the thread wakes next; under peerhash_mtx. */
+static struct timeval ka_next_wake;
 
 static struct pkat *pkat_new(struct peer *peer)
 {
@@ -219,6 +221,7 @@ void *bgp_keepalives_start(void *arg)
 
 		timeradd(&currtime, &next_update, &next_update);
 		TIMEVAL_TO_TIMESPEC(&next_update, &next_update_ts);
+		ka_next_wake = next_update;
 	}
 
 	/* clean up */
@@ -248,15 +251,32 @@ void bgp_keepalives_on(struct peer_connection *connection)
 		if (CHECK_FLAG(peer->thread_flags, PEER_THREAD_KEEPALIVES_ON))
 			return;
 
+		bool wake = true;
+
 		holder.peer = peer;
 		if (!hash_lookup(peerhash, &holder)) {
 			struct pkat *pkat = pkat_new(peer);
+			struct timeval due = pkat->last;
+
 			(void)hash_get(peerhash, pkat, hash_alloc_intern);
 			peer_lock(peer);
+
+			/*
+			 * EXPERIMENT: the thread walks all the peers each time
+			 * it wakes, with this mutex held.  The first keepalive
+			 * of this peer is due one keepalive time from now: the
+			 * thread has to wake only when that is before the time
+			 * it wakes anyway.
+			 */
+			due.tv_sec += atomic_load_explicit(&peer->v_keepalive,
+							   memory_order_relaxed);
+			if (peerhash->count > 1 && timercmp(&ka_next_wake, &due, <))
+				wake = false;
 		}
 		SET_FLAG(peer->thread_flags, PEER_THREAD_KEEPALIVES_ON);
 		/* Force the keepalive thread to wake up */
-		pthread_cond_signal(peerhash_cond);
+		if (wake)
+			pthread_cond_signal(peerhash_cond);
 	}
 }
 

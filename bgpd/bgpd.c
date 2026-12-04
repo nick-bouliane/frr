@@ -2288,7 +2288,15 @@ struct peer *peer_create(union sockunion *su, const char *conf_if, struct bgp *b
 	}
 
 	bgp_peer_gr_flags_update(peer);
-	BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(bgp, bgp->peer);
+
+	/*
+	 * EXPERIMENT: only this peer is new.  Without the flag it changes
+	 * nothing to what the other peers ask of zebra, and with the flag
+	 * there is no need to look at the other peers.
+	 */
+	if (CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART) &&
+	    bgp->present_zebra_gr_state == ZEBRA_GR_DISABLE)
+		bgp_zebra_send_capabilities(bgp, false);
 
 	return peer;
 }
