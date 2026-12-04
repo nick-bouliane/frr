@@ -300,6 +300,13 @@ struct bgp_master {
 	/* How big should we set the socket buffer size */
 	uint32_t socket_buffer;
 
+	/*
+	 * "bgp tcp-notsent-lowat": the bytes that the kernel takes from bgpd
+	 * for a peer before it has sent them; 0: as many as the send buffer
+	 * of the socket holds.
+	 */
+	uint32_t tcp_notsent_lowat;
+
 	/* Should we do wait for fib install globally? */
 	bool wait_for_fib;
 

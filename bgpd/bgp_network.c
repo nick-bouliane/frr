@@ -393,12 +393,33 @@ int bgp_tcp_mss_set(struct peer *peer)
 	return ret;
 }
 
+#if defined(__linux__) && !defined(TCP_NOTSENT_LOWAT)
+#define TCP_NOTSENT_LOWAT 25
+#endif
+
 static void bgp_socket_set_buffer_size(const int fd)
 {
 	if (getsockopt_so_sendbuf(fd) < (int)bm->socket_buffer)
 		setsockopt_so_sendbuf(fd, bm->socket_buffer);
 	if (getsockopt_so_recvbuf(fd) < (int)bm->socket_buffer)
 		setsockopt_so_recvbuf(fd, bm->socket_buffer);
+
+#ifdef TCP_NOTSENT_LOWAT
+	/*
+	 * Have the kernel take only a few bytes that it cannot send yet, and
+	 * say that the socket is writable when it holds fewer. What is to be
+	 * sent then waits in the output queue of the peer, where it is seen,
+	 * and bgpd writes a little often and not a lot seldom, which the
+	 * check of the progress of the output queue needs on a slow path.
+	 */
+	if (bm->tcp_notsent_lowat) {
+		int lowat = bm->tcp_notsent_lowat;
+
+		if (setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat)) < 0)
+			zlog_warn("%s: could not set TCP_NOTSENT_LOWAT to %d on socket %d: %s",
+				  __func__, lowat, fd, safe_strerror(errno));
+	}
+#endif
 }
 
 static const char *bgp_peer_active2str(enum bgp_peer_active active)

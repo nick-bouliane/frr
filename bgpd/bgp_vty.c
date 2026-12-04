@@ -22379,6 +22379,9 @@ int bgp_config_write(struct vty *vty)
 		vty_out(vty, "bgp output-queue-watermark high %u low %u\n", bm->outq_mark_high,
 			bm->outq_mark_low);
 
+	if (bm->tcp_notsent_lowat)
+		vty_out(vty, "bgp tcp-notsent-lowat %u\n", bm->tcp_notsent_lowat);
+
 	if (bm->io_threads != BGP_DEFAULT_IO_THREADS)
 		vty_out(vty, "bgp io-threads %u\n", bm->io_threads);
 
@@ -23334,6 +23337,31 @@ DEFPY (no_bgp_outq_limit,
 	return CMD_SUCCESS;
 }
 
+DEFPY (bgp_tcp_notsent_lowat,
+       bgp_tcp_notsent_lowat_cmd,
+       "bgp tcp-notsent-lowat (1-4294967295)$bytes",
+       BGP_STR
+       "Limit what the kernel takes for a peer before it has sent it, for new sessions\n"
+       "Bytes\n")
+{
+	bm->tcp_notsent_lowat = bytes;
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (no_bgp_tcp_notsent_lowat,
+       no_bgp_tcp_notsent_lowat_cmd,
+       "no bgp tcp-notsent-lowat [(1-4294967295)]",
+       NO_STR
+       BGP_STR
+       "Limit what the kernel takes for a peer before it has sent it, for new sessions\n"
+       "Bytes\n")
+{
+	bm->tcp_notsent_lowat = 0;
+
+	return CMD_SUCCESS;
+}
+
 DEFPY (bgp_outq_watermark,
        bgp_outq_watermark_cmd,
        "bgp output-queue-watermark high (1-4294967295)$high low (0-4294967295)$low",
@@ -23491,6 +23519,8 @@ void bgp_vty_init(void)
 	install_element(CONFIG_NODE, &bgp_outq_limit_cmd);
 	install_element(CONFIG_NODE, &no_bgp_outq_limit_cmd);
 	install_element(CONFIG_NODE, &bgp_outq_watermark_cmd);
+	install_element(CONFIG_NODE, &bgp_tcp_notsent_lowat_cmd);
+	install_element(CONFIG_NODE, &no_bgp_tcp_notsent_lowat_cmd);
 	install_element(CONFIG_NODE, &no_bgp_outq_watermark_cmd);
 	install_element(CONFIG_NODE, &bgp_io_threads_cmd);
 	install_element(CONFIG_NODE, &no_bgp_io_threads_cmd);
