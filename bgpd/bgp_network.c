@@ -1057,7 +1057,7 @@ static int bgp_listener(int sock, struct sockaddr *sa, socklen_t salen,
 		return ret;
 	}
 
-	ret = listen(sock, SOMAXCONN);
+	ret = listen(sock, SOMAXCONN * 2);
 	if (ret < 0) {
 		flog_err_sys(EC_LIB_SOCKET, "listen: %s", safe_strerror(errno));
 		return ret;
