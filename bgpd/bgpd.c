@@ -2620,7 +2620,14 @@ static void peer_group2peer_config_copy_af(struct peer_group *group,
 				  filter[afi][safi].advmap.condition);
 	}
 
-	if (peer->addpath_type[afi][safi] == BGP_ADDPATH_NONE) {
+	/*
+	 * The counts of bgp_addpath_type_changed() only move when the member
+	 * takes an addpath type from the group.  That function walks all the
+	 * peers of the instance, which is not to be done for each dynamic
+	 * neighbor of a group that has no addpath type.
+	 */
+	if (peer->addpath_type[afi][safi] == BGP_ADDPATH_NONE &&
+	    conf->addpath_type[afi][safi] != BGP_ADDPATH_NONE) {
 		peer->addpath_type[afi][safi] = conf->addpath_type[afi][safi];
 		bgp_addpath_type_changed(conf->bgp);
 	}
