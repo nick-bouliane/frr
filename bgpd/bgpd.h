@@ -614,6 +614,9 @@ struct as_confed {
 struct bgp_mplsvpn_nh_label_bind_cache;
 PREDECL_RBTREE_UNIQ(bgp_mplsvpn_nh_label_bind_cache);
 
+/* The peers of an instance, in the order of its peer list */
+PREDECL_RBTREE_NONUNIQ(bgp_peer_tree);
+
 /* List of peers that have connection errors in the io pthread */
 PREDECL_DLIST(bgp_peer_conn_errlist);
 
@@ -715,6 +718,8 @@ struct bgp {
 
 	/* BGP peer. */
 	struct list *peer;
+	/* The same peers in a tree, to find the place of a new one in the list */
+	struct bgp_peer_tree_head peer_tree;
 	struct hash *connectionhash;
 
 	/* BGP peer group.  */
@@ -1726,6 +1731,10 @@ struct peer {
 
 	/* BGP peer group.  */
 	struct peer_group *group;
+
+	/* This peer in the peer list of the instance, and in its tree */
+	struct listnode *peer_node;
+	struct bgp_peer_tree_item peer_tree_item;
 
 	/* BGP peer_af structures, per configured AF on this peer */
 	struct peer_af *peer_af_array[BGP_AF_MAX];

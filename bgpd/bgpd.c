@@ -1119,6 +1119,40 @@ int peer_cmp(struct peer *p1, struct peer *p2)
 	return sockunion_cmp(&p1->connection->su, &p2->connection->su);
 }
 
+static int bgp_peer_tree_cmp(const struct peer *p1, const struct peer *p2)
+{
+	return peer_cmp((struct peer *)p1, (struct peer *)p2);
+}
+
+DECLARE_RBTREE_NONUNIQ(bgp_peer_tree, struct peer, peer_tree_item, bgp_peer_tree_cmp);
+
+/*
+ * The peer list of an instance is sorted.  To find the place of a new peer
+ * with a walk of the list costs one comparison for each peer before it; the
+ * tree gives the peer that follows the new one, and the list node of that
+ * peer is where the new one goes.
+ */
+static void bgp_peer_list_add(struct bgp *bgp, struct peer *peer)
+{
+	struct peer *next;
+
+	assert(!peer->peer_node);
+
+	bgp_peer_tree_add(&bgp->peer_tree, peer);
+	next = bgp_peer_tree_next(&bgp->peer_tree, peer);
+	peer->peer_node = listnode_add_before(bgp->peer, next ? next->peer_node : NULL, peer);
+}
+
+static void bgp_peer_list_del(struct bgp *bgp, struct peer *peer)
+{
+	if (!peer->peer_node)
+		return;
+
+	bgp_peer_tree_del(&bgp->peer_tree, peer);
+	list_delete_node(bgp->peer, peer->peer_node);
+	peer->peer_node = NULL;
+}
+
 static unsigned int connection_hash_key_make(const void *p)
 {
 	const struct peer_connection *connection = p;
@@ -2131,11 +2165,11 @@ void bgp_peer_conf_if_to_su_update(struct peer_connection *connection)
 			 */
 			bgp_unlink_nexthop_by_peer(peer);
 			hash_release(peer->bgp->connectionhash, connection);
-			listnode_delete(peer->bgp->peer, peer);
+			bgp_peer_list_del(peer->bgp, peer);
 
 			connection->su = new_su;
 			(void)hash_get(peer->bgp->connectionhash, connection, hash_alloc_intern);
-			listnode_add_sort(peer->bgp->peer, peer);
+			bgp_peer_list_add(peer->bgp, peer);
 		}
 	}
 }
@@ -2233,7 +2267,7 @@ struct peer *peer_create(union sockunion *su, const char *conf_if, struct bgp *b
 
 	peer = peer_lock(peer); /* bgp peer list reference */
 	peer->group = group;
-	listnode_add_sort(bgp->peer, peer);
+	bgp_peer_list_add(bgp, peer);
 
 	if (config_node)
 		SET_FLAG(peer->flags, PEER_FLAG_CONFIG_NODE);
@@ -2309,7 +2343,7 @@ struct peer *peer_create_accept(struct bgp *bgp, union sockunion *su)
 	peer = peer_new(bgp, su, UNKNOWN);
 
 	peer = peer_lock(peer); /* bgp peer list reference */
-	listnode_add_sort(bgp->peer, peer);
+	bgp_peer_list_add(bgp, peer);
 	(void)hash_get(bgp->connectionhash, peer->connection, hash_alloc_intern);
 
 	return peer;
@@ -3089,8 +3123,7 @@ int peer_delete(struct peer *peer)
 	bgp_timer_set(peer->connection); /* stops all timers for Deleted */
 
 	/* Delete from all peer list. */
-	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)
-	    && (pn = listnode_lookup(bgp->peer, peer))) {
+	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP) && peer->peer_node) {
 		/*
 		 * Removing from the list node first because
 		 * peer_unlock *can* call peer_delete( I know,
@@ -3098,7 +3131,7 @@ int peer_delete(struct peer *peer)
 		 * the su recalculate function we'll ensure
 		 * it's in there or not.
 		 */
-		list_delete_node(bgp->peer, pn);
+		bgp_peer_list_del(bgp, peer);
 		hash_release(bgp->connectionhash, peer->connection);
 		peer_unlock(peer); /* bgp peer list reference */
 	}
@@ -3660,10 +3693,10 @@ int peer_group_bind(struct bgp *bgp, union sockunion *su, struct peer *peer,
 		if (peer->group) {
 			assert(group && peer->group == group);
 		} else {
-			listnode_delete(bgp->peer, peer);
+			bgp_peer_list_del(bgp, peer);
 
 			peer->group = group;
-			listnode_add_sort(bgp->peer, peer);
+			bgp_peer_list_add(bgp, peer);
 
 			peer = peer_lock(peer); /* group->peer list reference */
 			listnode_add(group->peer, peer);
@@ -3834,6 +3867,7 @@ static struct bgp *bgp_create(as_t *as, const char *name,
 	SET_FLAG(bgp->peer_self->cap, PEER_CAP_AS4_ADV);
 
 	bgp->peer = list_new();
+	bgp_peer_tree_init(&bgp->peer_tree);
 
 peer_init:
 	bgp->peer->cmp = (int (*)(void *, void *))peer_cmp;
@@ -4792,6 +4826,7 @@ void bgp_free(struct bgp *bgp)
 	QOBJ_UNREG(bgp);
 
 	list_delete(&bgp->group);
+	bgp_peer_tree_fini(&bgp->peer_tree);
 	list_delete(&bgp->peer);
 
 	hash_clean_and_free(&bgp->connectionhash, NULL);
