@@ -13413,6 +13413,7 @@ DEFPY(show_bgp_router,
 	if (uj) {
 		json_object_int_add(json, "bgpInputQueueLimit", bm->inq_limit);
 		json_object_int_add(json, "bgpOutputQueueLimit", bm->outq_limit);
+		json_object_int_add(json, "bgpIoThreads", bgp_pth_io_count);
 		bgp_show_outq_full_summary(vty, json);
 		bgp_show_slow_peer_summary(vty, json);
 		json_object_int_add(json, "zebraAnnounceCount",
@@ -13431,6 +13432,7 @@ DEFPY(show_bgp_router,
 	} else {
 		vty_out(vty, "BGP Input Queue Limit: %d\n", bm->inq_limit);
 		vty_out(vty, "BGP Output Queue Limit: %d\n", bm->outq_limit);
+		vty_out(vty, "BGP I/O Threads: %u\n", bgp_pth_io_count);
 		bgp_show_outq_full_summary(vty, NULL);
 		bgp_show_slow_peer_summary(vty, NULL);
 		vty_out(vty, "Zebra announce queue (priority): %zu\n",
@@ -22344,6 +22346,9 @@ int bgp_config_write(struct vty *vty)
 	if (bm->outq_limit != BM_DEFAULT_Q_LIMIT)
 		vty_out(vty, "bgp output-queue-limit %u\n", bm->outq_limit);
 
+	if (bm->io_threads != BGP_DEFAULT_IO_THREADS)
+		vty_out(vty, "bgp io-threads %u\n", bm->io_threads);
+
 	vty_out(vty, "!\n");
 
 	/* BGP configuration. */
@@ -23296,6 +23301,63 @@ DEFPY (no_bgp_outq_limit,
 	return CMD_SUCCESS;
 }
 
+/*
+ * The I/O thread of a connection follows from the number of I/O threads, so
+ * that number is not changed once there are neighbors.
+ */
+static bool bgp_io_threads_changeable(void)
+{
+	struct listnode *node;
+	struct bgp *bgp;
+
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp)) {
+		if (listcount(bgp->peer))
+			return false;
+	}
+
+	return true;
+}
+
+DEFPY (bgp_io_threads,
+       bgp_io_threads_cmd,
+       "bgp io-threads (1-64)$count",
+       BGP_STR
+       "Set the number of BGP I/O threads\n"
+       "Number of threads\n")
+{
+	bm->io_threads = count;
+
+	if ((unsigned int)count == bgp_pth_io_count)
+		return CMD_SUCCESS;
+
+	if ((unsigned int)count < bgp_pth_io_count || !bgp_io_threads_changeable()) {
+		vty_out(vty, "%% %u I/O thread(s) now, %u after bgpd is restarted\n",
+			bgp_pth_io_count, (unsigned int)count);
+		return CMD_SUCCESS;
+	}
+
+	bgp_io_threads_resize(count);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (no_bgp_io_threads,
+       no_bgp_io_threads_cmd,
+       "no bgp io-threads [(1-64)$count]",
+       NO_STR
+       BGP_STR
+       "Set the number of BGP I/O threads\n"
+       "Number of threads\n")
+{
+	bm->io_threads = BGP_DEFAULT_IO_THREADS;
+
+	if (bgp_pth_io_count != BGP_DEFAULT_IO_THREADS)
+		vty_out(vty, "%% %u I/O thread(s) now, %u after bgpd is restarted\n",
+			bgp_pth_io_count, BGP_DEFAULT_IO_THREADS);
+
+	return CMD_SUCCESS;
+}
+
 
 /* Initialization of BGP interface. */
 static void bgp_vty_if_init(void)
@@ -23355,6 +23417,8 @@ void bgp_vty_init(void)
 	install_element(CONFIG_NODE, &no_bgp_inq_limit_cmd);
 	install_element(CONFIG_NODE, &bgp_outq_limit_cmd);
 	install_element(CONFIG_NODE, &no_bgp_outq_limit_cmd);
+	install_element(CONFIG_NODE, &bgp_io_threads_cmd);
+	install_element(CONFIG_NODE, &no_bgp_io_threads_cmd);
 
 	/* "bgp local-mac" hidden commands. */
 	install_element(CONFIG_NODE, &bgp_local_mac_cmd);

@@ -44,7 +44,7 @@ static bool validate_header(struct peer_connection *connection);
 
 void bgp_writes_on(struct peer_connection *connection)
 {
-	struct frr_pthread *fpt = bgp_pth_io;
+	struct frr_pthread *fpt = bgp_io_thread(connection);
 
 	assert(fpt->running);
 
@@ -64,7 +64,7 @@ void bgp_writes_on(struct peer_connection *connection)
 void bgp_writes_off(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
-	struct frr_pthread *fpt = bgp_pth_io;
+	struct frr_pthread *fpt = bgp_io_thread(connection);
 
 	assert(fpt->running);
 
@@ -85,7 +85,7 @@ void bgp_writes_off(struct peer_connection *connection)
 
 void bgp_reads_on(struct peer_connection *connection)
 {
-	struct frr_pthread *fpt = bgp_pth_io;
+	struct frr_pthread *fpt = bgp_io_thread(connection);
 	assert(fpt->running);
 
 	assert(connection->status != Deleted);
@@ -104,7 +104,7 @@ void bgp_reads_on(struct peer_connection *connection)
 
 void bgp_reads_off(struct peer_connection *connection)
 {
-	struct frr_pthread *fpt = bgp_pth_io;
+	struct frr_pthread *fpt = bgp_io_thread(connection);
 	assert(fpt->running);
 
 	event_cancel_async(fpt->master, &connection->t_read, NULL);
@@ -124,13 +124,13 @@ void bgp_reads_off(struct peer_connection *connection)
  */
 static void bgp_process_writes(struct event *event)
 {
-	static struct peer *peer;
+	struct peer *peer;
 	struct peer_connection *connection = EVENT_ARG(event);
 	uint16_t status;
 	bool reschedule = false;
 	bool resume = false;
 	bool fatal = false;
-	struct frr_pthread *fpt = bgp_pth_io;
+	struct frr_pthread *fpt = bgp_io_thread(connection);
 
 	peer = connection->peer;
 
@@ -260,12 +260,12 @@ static void bgp_process_reads(struct event *event)
 {
 	/* clang-format off */
 	struct peer_connection *connection = EVENT_ARG(event);
-	static struct peer *peer;       /* peer to read from */
+	struct peer *peer;              /* peer to read from */
 	uint16_t status;                /* bgp_read status code */
 	bool fatal = false;             /* whether fatal error occurred */
 	bool added_pkt = false;         /* whether we pushed onto ->connection.ibuf */
 	int code = 0;                   /* FSM code if error occurred */
-	static bool ibuf_full_logged;   /* Have we logged full already */
+	static _Thread_local bool ibuf_full_logged; /* Have we logged full already */
 	int ret = 1;
 	/* clang-format on */
 
@@ -274,7 +274,7 @@ static void bgp_process_reads(struct event *event)
 	if (bm->terminating || connection->fd < 0)
 		return;
 
-	struct frr_pthread *fpt = bgp_pth_io;
+	struct frr_pthread *fpt = bgp_io_thread(connection);
 
 	frr_with_mutex (&connection->io_mtx) {
 		status = bgp_read(connection, &code);
@@ -554,7 +554,8 @@ done : {
 	return status;
 }
 
-uint8_t ibuf_scratch[BGP_IBUF_WORK_SIZE];
+/* Each I/O thread has its own */
+static _Thread_local uint8_t ibuf_scratch[BGP_IBUF_WORK_SIZE];
 /*
  * Reads a chunk of data from peer->connection.fd into
  * peer->connection.ibuf_work.
@@ -564,9 +565,8 @@ uint8_t ibuf_scratch[BGP_IBUF_WORK_SIZE];
  *
  * @return status flag (see top-of-file)
  *
- * PLEASE NOTE:  If we ever transform the bgp_read to be a pthread
- * per peer then we need to rethink the global ibuf_scratch
- * data structure above.
+ * PLEASE NOTE:  ibuf_scratch is what the I/O thread that runs this reads
+ * into, and nothing of it is kept from one call to the next.
  */
 static uint16_t bgp_read(struct peer_connection *connection, int *code_p)
 {

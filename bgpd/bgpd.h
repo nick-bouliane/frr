@@ -116,8 +116,15 @@ enum bgp_af_index {
 #define FOREACH_SAFI(safi)                                            \
 	for (safi = SAFI_UNICAST; safi < SAFI_MAX; safi++)
 
-extern struct frr_pthread *bgp_pth_io;
+#define BGP_DEFAULT_IO_THREADS 1
+#define BGP_MAX_IO_THREADS     64
+
+struct peer_connection;
+
+extern struct frr_pthread *bgp_pth_io[BGP_MAX_IO_THREADS];
+extern unsigned int bgp_pth_io_count;
 extern struct frr_pthread *bgp_pth_ka;
+extern struct frr_pthread *bgp_io_thread(const struct peer_connection *connection);
 
 /* FIFO list for peer connections */
 PREDECL_LIST(peer_connection_fifo);
@@ -330,6 +337,9 @@ struct bgp_master {
 #define BM_DEFAULT_Q_LIMIT 10000
 	uint32_t inq_limit;
 	uint32_t outq_limit;
+
+	/* "bgp io-threads" */
+	uint8_t io_threads;
 
 	/*
 	 * Output queues at outq_limit, see bgp_outq_full_update(). The main
@@ -2888,6 +2898,7 @@ extern void bgp_master_init(struct event_loop *master, const int buffer_size,
 extern void bgp_init(unsigned short instance);
 extern void bgp_dynamic_aggr_init(void);
 extern void bgp_pthreads_run(void);
+extern void bgp_io_threads_resize(unsigned int count);
 extern void bgp_pthreads_finish(void);
 extern void bgp_route_map_init(void);
 extern void bgp_session_reset(struct peer *peer);

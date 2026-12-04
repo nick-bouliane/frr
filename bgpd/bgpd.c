@@ -9278,6 +9278,7 @@ void bgp_master_init(struct event_loop *master, const int buffer_size,
 	bm->ip_tos = IPTOS_PREC_INTERNETCONTROL;
 	bm->inq_limit = BM_DEFAULT_Q_LIMIT;
 	bm->outq_limit = BM_DEFAULT_Q_LIMIT;
+	bm->io_threads = BGP_DEFAULT_IO_THREADS;
 	bm->restart_time = BGP_DEFAULT_RESTART_TIME;
 	bm->stalepath_time = BGP_DEFAULT_STALEPATH_TIME;
 	bm->select_defer_time = BGP_DEFAULT_SELECT_DEFERRAL_TIME;
@@ -9371,34 +9372,99 @@ static const struct cmd_variable_handler bgp_viewvrf_var_handlers[] = {
 	{.completions = NULL},
 };
 
-struct frr_pthread *bgp_pth_io;
+struct frr_pthread *bgp_pth_io[BGP_MAX_IO_THREADS];
+unsigned int bgp_pth_io_count;
 struct frr_pthread *bgp_pth_ka;
 
-static void bgp_pthreads_init(void)
-{
-	assert(!bgp_pth_io);
-	assert(!bgp_pth_ka);
+static bool bgp_pthreads_running;
 
+/*
+ * The I/O thread of a connection. All of the I/O of a connection is done by
+ * one thread, the same one for as long as the connection exists.
+ */
+struct frr_pthread *bgp_io_thread(const struct peer_connection *connection)
+{
+	uint32_t hash;
+
+	hash = (uint32_t)((uintptr_t)connection * 0x9e3779b9U);
+	/*
+	 * The low bits of the product follow the alignment of the pointer;
+	 * without the high bits in them, a number of threads that is a power
+	 * of two gives all of the connections to the first thread.
+	 */
+	hash ^= hash >> 16;
+
+	return bgp_pth_io[hash % bgp_pth_io_count];
+}
+
+static struct frr_pthread *bgp_io_thread_new(unsigned int idx)
+{
 	struct frr_pthread_attr io = {
 		.start = frr_pthread_attr_default.start,
 		.stop = frr_pthread_attr_default.stop,
 	};
+	char name[32], os_name[16];
+
+	/* the first one keeps the names that the only I/O thread had */
+	if (!idx)
+		return frr_pthread_new(&io, "BGP I/O thread", "bgpd_io");
+
+	snprintf(name, sizeof(name), "BGP I/O thread %u", idx);
+	snprintf(os_name, sizeof(os_name), "bgpd_io_%u", idx);
+
+	return frr_pthread_new(&io, name, os_name);
+}
+
+static void bgp_pthreads_init(void)
+{
+	assert(!bgp_pth_io_count);
+	assert(!bgp_pth_ka);
+
 	struct frr_pthread_attr ka = {
 		.start = bgp_keepalives_start,
 		.stop = bgp_keepalives_stop,
 	};
-	bgp_pth_io = frr_pthread_new(&io, "BGP I/O thread", "bgpd_io");
+	bgp_pth_io[0] = bgp_io_thread_new(0);
+	bgp_pth_io_count = 1;
 	bgp_pth_ka = frr_pthread_new(&ka, "BGP Keepalives thread", "bgpd_ka");
 }
 
 void bgp_pthreads_run(void)
 {
-	frr_pthread_run(bgp_pth_io, NULL);
+	unsigned int i;
+
+	for (i = 0; i < bgp_pth_io_count; i++)
+		frr_pthread_run(bgp_pth_io[i], NULL);
 	frr_pthread_run(bgp_pth_ka, NULL);
 
 	/* Wait until threads are ready. */
-	frr_pthread_wait_running(bgp_pth_io);
+	for (i = 0; i < bgp_pth_io_count; i++)
+		frr_pthread_wait_running(bgp_pth_io[i]);
 	frr_pthread_wait_running(bgp_pth_ka);
+
+	bgp_pthreads_running = true;
+}
+
+/*
+ * Add I/O threads, up to count of them. The thread of a connection follows
+ * from the number of threads: this is for when there is no connection yet.
+ */
+void bgp_io_threads_resize(unsigned int count)
+{
+	unsigned int i;
+
+	assert(count <= BGP_MAX_IO_THREADS);
+
+	for (i = bgp_pth_io_count; i < count; i++) {
+		bgp_pth_io[i] = bgp_io_thread_new(i);
+		if (bgp_pthreads_running) {
+			frr_pthread_run(bgp_pth_io[i], NULL);
+			frr_pthread_wait_running(bgp_pth_io[i]);
+		}
+	}
+
+	if (count > bgp_pth_io_count)
+		bgp_pth_io_count = count;
 }
 
 void bgp_pthreads_finish(void)
