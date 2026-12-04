@@ -66,9 +66,10 @@ void bpacket_free(struct bpacket *pkt)
 {
 	int i;
 
-	if (pkt->buffer)
-		stream_free(pkt->buffer);
+	/* its own reference, and those that no peer took */
+	stream_free_n(pkt->buffer, pkt->buffer_refs + 1);
 	pkt->buffer = NULL;
+	pkt->buffer_refs = 0;
 	for (i = 0; i < BPACKET_MED_VARIANTS; i++) {
 		stream_free(pkt->med_variant[i]);
 		pkt->med_variant[i] = NULL;
@@ -379,6 +380,29 @@ void bpacket_queue_show_vty(struct bpacket_queue *q, struct vty *vty)
 }
 
 /*
+ * Get a reference on the buffer of a packet, for a peer that is sent it as it
+ * is.
+ *
+ * The reference count of a stream is written by every thread that holds the
+ * stream. Each reference that the main pthread takes, one for each peer of
+ * the subgroup, costs it what it takes to get the count back from the I/O
+ * pthreads that are sending the packet. The references for the peers of the
+ * subgroup are therefore taken at once, when the first of them is sent the
+ * packet, and those that no peer took are given back when the packet is freed.
+ */
+static struct stream *bpacket_buffer_ref(struct bpacket *pkt, struct peer_af *paf)
+{
+	if (!pkt->buffer_refs) {
+		pkt->buffer_refs = MAX(PAF_SUBGRP(paf)->peer_count, 1);
+		stream_ref_n(pkt->buffer, pkt->buffer_refs);
+	}
+
+	pkt->buffer_refs--;
+
+	return pkt->buffer;
+}
+
+/*
  * Get the stream of a packet of a subgroup that has the given MED at the
  * given offset: its buffer, or a copy of its buffer with that MED.
  *
@@ -470,7 +494,7 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 	vec = &pkt->arr.entries[BGP_ATTR_VEC_NH];
 
 	if (!CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_UPDATED))
-		return stream_ref(s);
+		return s == pkt->buffer ? bpacket_buffer_ref(pkt, paf) : stream_ref(s);
 
 	uint8_t nhlen;
 	afi_t nhafi;
@@ -741,6 +765,9 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 	}
 
 	/* The next hop in the packet did not have to change for this peer, share it */
+	if (s == pkt->buffer)
+		return bpacket_buffer_ref(pkt, paf);
+
 	if (s == base)
 		stream_ref(s);
 

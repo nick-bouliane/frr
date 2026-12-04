@@ -97,6 +97,11 @@ struct bpacket {
 	LIST_HEAD(pkt_peer_list, peer_af) peers;
 
 	struct stream *buffer;
+	/*
+	 * References on buffer that were taken ahead for the peers that are
+	 * sent it as it is, see bpacket_buffer_ref()
+	 */
+	uint32_t buffer_refs;
 	bpacket_attr_vec_arr arr;
 
 	/*

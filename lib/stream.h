@@ -110,8 +110,17 @@ struct stream {
 	size_t endp;	       /* last valid data position */
 	size_t size;	       /* size of data segment */
 	bool allow_expansion;  /* whether stream can be expanded */
-	atomic_uint_fast32_t refcnt; /* number of holders, see above */
 	unsigned char *data;   /* data pointer */
+
+	/*
+	 * The holders of a shared stream change the reference count, each in
+	 * its own thread, and they all read what is above. The padding keeps
+	 * the count out of the cache lines of what they read, and of what
+	 * follows the stream in memory.
+	 */
+	char pad_before_refcnt[64];
+	atomic_uint_fast32_t refcnt; /* number of holders, see above */
+	char pad_after_refcnt[64 - sizeof(atomic_uint_fast32_t)];
 };
 
 /* First in first out queue structure. */
@@ -160,12 +169,14 @@ extern struct stream *stream_new_expandable(size_t);
  *    s, for the convenience of the caller
  */
 extern struct stream *stream_ref(struct stream *s);
+extern struct stream *stream_ref_n(struct stream *s, uint32_t n);
 
 /*
  * Drop a reference on a stream, releasing it if that was the last one.
  * NULL is accepted and ignored.
  */
 extern void stream_free(struct stream *s);
+extern void stream_free_n(struct stream *s, uint32_t n);
 /* Copy 'src' into 'dest', returns 'dest' */
 extern struct stream *stream_copy(struct stream *dest,
 				  const struct stream *src);

@@ -121,6 +121,13 @@ struct stream *stream_ref(struct stream *s)
 	return s;
 }
 
+/* Take n references at once, each is dropped like one of stream_ref() */
+struct stream *stream_ref_n(struct stream *s, uint32_t n)
+{
+	atomic_fetch_add_explicit(&s->refcnt, n, memory_order_relaxed);
+	return s;
+}
+
 /* Drop a reference, free the stream if it was the last one. */
 void stream_free(struct stream *s)
 {
@@ -128,6 +135,19 @@ void stream_free(struct stream *s)
 		return;
 
 	if (atomic_fetch_sub_explicit(&s->refcnt, 1, memory_order_acq_rel) != 1)
+		return;
+
+	XFREE(MTYPE_STREAM, s->data);
+	XFREE(MTYPE_STREAM, s);
+}
+
+/* Drop n references at once, free the stream if they were the last ones. */
+void stream_free_n(struct stream *s, uint32_t n)
+{
+	if (!s || !n)
+		return;
+
+	if (atomic_fetch_sub_explicit(&s->refcnt, n, memory_order_acq_rel) != n)
 		return;
 
 	XFREE(MTYPE_STREAM, s->data);
