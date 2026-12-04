@@ -5,6 +5,8 @@
 
 #include <zebra.h>
 
+#include "libfrr.h"
+
 #include "prefix.h"
 #include "filter.h"
 #include "routemap.h"
@@ -5140,6 +5142,29 @@ void bgp_route_map_update_timer(struct event *event)
 	route_map_walk_update_list(bgp_route_map_process_update_cb);
 }
 
+/*
+ * The delay timer is there to take several changes of route-maps together.
+ * When the configuration read at start is at its end, its route-maps are all
+ * there and there is no later change to wait for: to wait leaves the peers
+ * that come up meanwhile to be walked, for each route-map, when the timer
+ * expires.
+ */
+void bgp_route_map_update_flush(void)
+{
+	if (!event_is_scheduled(bm->t_rmap_update))
+		return;
+
+	event_cancel(&bm->t_rmap_update);
+	route_map_walk_update_list(bgp_route_map_process_update_cb);
+}
+
+/* The daemon has read its own configuration file. */
+static int bgp_route_map_config_post(struct event_loop *tm)
+{
+	bgp_route_map_update_flush();
+	return 0;
+}
+
 static void bgp_route_map_mark_update(const char *rmap_name)
 {
 	struct listnode *node, *nnode;
@@ -8328,6 +8353,7 @@ void bgp_route_map_init(void)
 	route_map_add_hook(bgp_route_map_add);
 	route_map_delete_hook(bgp_route_map_delete);
 	route_map_event_hook(bgp_route_map_event);
+	hook_register(frr_config_post, bgp_route_map_config_post);
 
 	route_map_match_interface_hook(generic_match_add);
 	route_map_no_match_interface_hook(generic_match_delete);

@@ -23113,16 +23113,21 @@ static void bgp_config_start(struct vty *vty)
 static void bgp_config_end(struct vty *vty)
 {
 #define BGP_POST_CONFIG_DELAY_SECONDS 1
-	uint32_t bgp_post_config_delay =
-		event_is_scheduled(bm->t_rmap_update)
-			? event_timer_remain_second(bm->t_rmap_update)
-			: BGP_POST_CONFIG_DELAY_SECONDS;
+	uint32_t bgp_post_config_delay;
 
 	/* If BGP config processing thread isn't running, then
 	 * we can return and rely it's properly handled.
 	 */
 	if (!bgp_config_inprocess())
 		return;
+
+	/* The route-maps of the configuration read at start (vtysh) */
+	if (!CHECK_FLAG(bm->flags, BM_FLAG_CONFIG_LOADED))
+		bgp_route_map_update_flush();
+
+	bgp_post_config_delay = event_is_scheduled(bm->t_rmap_update)
+					? event_timer_remain_second(bm->t_rmap_update)
+					: BGP_POST_CONFIG_DELAY_SECONDS;
 
 	SET_FLAG(bm->flags, BM_FLAG_CONFIG_LOADED);
 
