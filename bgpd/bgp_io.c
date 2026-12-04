@@ -55,8 +55,14 @@ void bgp_writes_on(struct peer_connection *connection)
 	assert(!connection->t_connect_check_w);
 	assert(connection->fd);
 
-	event_add_write(fpt->master, bgp_process_writes, connection,
-			connection->fd, &connection->t_write);
+	/*
+	 * Not an event of the socket: the socket takes what is written to it
+	 * nearly always, and to wait for it to say so costs the caller, the
+	 * main pthread for the most, system calls for each time that the
+	 * queue was empty. bgp_process_writes() waits for the socket when it
+	 * has to.
+	 */
+	event_add_event(fpt->master, bgp_process_writes, connection, 0, &connection->t_write);
 
 	SET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_ON);
 }
@@ -137,10 +143,6 @@ static void bgp_process_writes(struct event *event)
 	if (connection->fd < 0)
 		return;
 
-	/* Anticipate rescheduling */
-	event_add_write(fpt->master, bgp_process_writes, connection, connection->fd,
-			&connection->t_write);
-
 	frr_with_mutex (&connection->io_mtx) {
 		status = bgp_write(connection);
 		reschedule = (stream_ring_count(connection->obuf) != 0);
@@ -166,16 +168,27 @@ static void bgp_process_writes(struct event *event)
 
 		/*
 		 * Whoever queues a packet does so under io_mtx and calls
-		 * bgp_writes_on() afterwards, which does nothing while the
-		 * write event is scheduled. The event must therefore be
-		 * cancelled before the mutex is released: cancelling it later
-		 * could take it away from packets that were queued, and whose
+		 * bgp_writes_on() afterwards, which does nothing while this
+		 * function is scheduled, and which may have scheduled it since
+		 * it was called. What is scheduled must therefore be settled
+		 * before the mutex is released: cancelling later could take
+		 * the event away from packets that were queued, and whose
 		 * bgp_writes_on() was called, since the check above. They would
 		 * then stay in the queue until something else is sent to this
 		 * peer.
 		 */
-		if (!reschedule)
+		if (!reschedule) {
 			event_cancel(&connection->t_write);
+		} else if (CHECK_FLAG(status, BGP_IO_TRANS_ERR)) {
+			/* The socket takes no more: come back when it does */
+			event_cancel(&connection->t_write);
+			event_add_write(fpt->master, bgp_process_writes, connection, connection->fd,
+					&connection->t_write);
+		} else {
+			/* More than is written in one go: let the others have theirs */
+			event_add_event(fpt->master, bgp_process_writes, connection, 0,
+					&connection->t_write);
+		}
 	}
 
 	if (resume && !fatal)
