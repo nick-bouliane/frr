@@ -119,6 +119,15 @@ enum bgp_af_index {
 #define BGP_DEFAULT_IO_THREADS 1
 #define BGP_MAX_IO_THREADS     64
 
+/*
+ * The share of one pthread in the packets of all output queues, see
+ * bgp_outq_total(); on a cache line of its own.
+ */
+#define BGP_OUTQ_SLOTS (BGP_MAX_IO_THREADS + 4)
+struct bgp_outq_slot {
+	_Atomic uint32_t count;
+} __attribute__((aligned(64)));
+
 struct peer_connection;
 
 extern struct frr_pthread *bgp_pth_io[BGP_MAX_IO_THREADS];
@@ -347,6 +356,33 @@ struct bgp_master {
 	 */
 	struct bgp_outq_full_summary outq_full;
 	pthread_mutex_t outq_full_mtx;
+
+	/*
+	 * "bgp output-queue-watermark", see bgp_outq_mark_added(): the packets
+	 * in the output queues of all peers together, and whether there are so
+	 * many that each peer is held to the high mark.
+	 *
+	 * Each pthread that queues or writes packets counts in a slot of its
+	 * own, so that none waits for the cache line of another; the sum of
+	 * the slots is the number of packets.
+	 */
+	struct bgp_outq_slot outq_slot[BGP_OUTQ_SLOTS];
+	_Atomic uint32_t outq_slots;
+	/* packets per established peer; 0: no watermark */
+	uint32_t outq_mark_high;
+	uint32_t outq_mark_low;
+	/* established peers of all instances; main pthread */
+	uint32_t outq_mark_peers;
+	/* the marks, times the established peers */
+	_Atomic uint32_t outq_total_high;
+	_Atomic uint32_t outq_total_low;
+	_Atomic bool outq_held;
+	/* the most packets seen while there is a watermark; main pthread */
+	uint32_t outq_total_peak;
+	/* statistics, with outq_full_mtx held */
+	uint32_t outq_held_count;
+	int64_t outq_held_since;
+	uint64_t outq_held_usec;
 
 	/* Slow peers, see bgp_slow_peer.c */
 	struct bgp_slow_peer_summary slow_peer;
@@ -1710,6 +1746,9 @@ struct peer_connection {
 	int64_t outq_full_since;
 	uint64_t outq_full_run_usec;
 	bool outq_full_run;
+
+	/* The packets of obuf that bgp_outq_total() has; guarded by io_mtx */
+	uint32_t outq_counted;
 };
 
 /* Declare the FIFO list implementation */

@@ -13248,10 +13248,19 @@ static void bgp_show_outq_full_summary(struct vty *vty, json_object *json)
 	uint32_t peers, peak, ever, count;
 	uint64_t total, longest;
 	int64_t peak_time, last;
+	uint32_t held_count;
+	uint64_t held_usec;
+	int64_t held_since;
 
 	frr_with_mutex (&bm->outq_full_mtx) {
 		all = bm->outq_full;
+		held_count = bm->outq_held_count;
+		held_usec = bm->outq_held_usec;
+		held_since = bm->outq_held_since;
 	}
+
+	if (held_since && now > held_since)
+		held_usec += now - held_since;
 
 	peers = all.peers;
 	peak = all.peers_peak;
@@ -13275,9 +13284,29 @@ static void bgp_show_outq_full_summary(struct vty *vty, json_object *json)
 		if (last)
 			json_object_int_add(json, "bgpOutputQueueFullLastTimerMsecs",
 					    (now - last) / 1000);
+		json_object_int_add(json, "bgpOutputQueuePackets", bgp_outq_total());
+		if (bm->outq_mark_high) {
+			json_object_int_add(json, "bgpOutputQueueWatermarkHigh", bm->outq_mark_high);
+			json_object_int_add(json, "bgpOutputQueueWatermarkLow", bm->outq_mark_low);
+			json_object_int_add(json, "bgpOutputQueuePacketsPeak", bm->outq_total_peak);
+			json_object_boolean_add(json, "bgpOutputQueueHeld", held_since != 0);
+			json_object_int_add(json, "bgpOutputQueueHeldCount", held_count);
+			json_object_int_add(json, "bgpOutputQueueHeldTotalMsecs", held_usec / 1000);
+		}
 		return;
 	}
 
+	vty_out(vty, "BGP Output Queue Packets: %u\n", bgp_outq_total());
+	if (bm->outq_mark_high) {
+		vty_out(vty, "BGP Output Queue Watermark: high %u, low %u packets per established peer\n",
+			bm->outq_mark_high, bm->outq_mark_low);
+		vty_out(vty, "  Most packets in the output queues: %u\n", bm->outq_total_peak);
+		vty_out(vty, "  Peers held to the high mark now: %s\n", held_since ? "yes" : "no");
+		vty_out(vty,
+			"  Times the peers were held to the high mark: %u, %" PRIu64 ".%03" PRIu64
+			" seconds in total\n",
+			held_count, held_usec / 1000000, held_usec / 1000 % 1000);
+	}
 	vty_out(vty, "BGP Output Queue Full:\n");
 	vty_out(vty, "  Peers at the limit now: %u\n", peers);
 	vty_out(vty, "  Most peers at the limit at once: %u", peak);
@@ -22346,6 +22375,10 @@ int bgp_config_write(struct vty *vty)
 	if (bm->outq_limit != BM_DEFAULT_Q_LIMIT)
 		vty_out(vty, "bgp output-queue-limit %u\n", bm->outq_limit);
 
+	if (bm->outq_mark_high)
+		vty_out(vty, "bgp output-queue-watermark high %u low %u\n", bm->outq_mark_high,
+			bm->outq_mark_low);
+
 	if (bm->io_threads != BGP_DEFAULT_IO_THREADS)
 		vty_out(vty, "bgp io-threads %u\n", bm->io_threads);
 
@@ -23301,6 +23334,46 @@ DEFPY (no_bgp_outq_limit,
 	return CMD_SUCCESS;
 }
 
+DEFPY (bgp_outq_watermark,
+       bgp_outq_watermark_cmd,
+       "bgp output-queue-watermark high (1-4294967295)$high low (0-4294967295)$low",
+       BGP_STR
+       "Hold each peer to a few packets while the output queues of all peers are long\n"
+       "Start when the queues hold this many packets per established peer\n"
+       "Packets, which is then also the most a peer may have in its queue\n"
+       "Stop when the queues hold no more than this many packets per established peer\n"
+       "Packets\n")
+{
+	if (low >= high) {
+		vty_out(vty, "%% The low mark must be under the high mark\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	bm->outq_mark_high = high;
+	bm->outq_mark_low = low;
+	bgp_outq_mark_update();
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (no_bgp_outq_watermark,
+       no_bgp_outq_watermark_cmd,
+       "no bgp output-queue-watermark [high (1-4294967295) low (0-4294967295)]",
+       NO_STR
+       BGP_STR
+       "Hold each peer to a few packets while the output queues of all peers are long\n"
+       "Start when the queues hold this many packets per established peer\n"
+       "Packets, which is then also the most a peer may have in its queue\n"
+       "Stop when the queues hold no more than this many packets per established peer\n"
+       "Packets\n")
+{
+	bm->outq_mark_high = 0;
+	bm->outq_mark_low = 0;
+	bgp_outq_mark_update();
+
+	return CMD_SUCCESS;
+}
+
 /*
  * The I/O thread of a connection follows from the number of I/O threads, so
  * that number is not changed once there are neighbors.
@@ -23417,6 +23490,8 @@ void bgp_vty_init(void)
 	install_element(CONFIG_NODE, &no_bgp_inq_limit_cmd);
 	install_element(CONFIG_NODE, &bgp_outq_limit_cmd);
 	install_element(CONFIG_NODE, &no_bgp_outq_limit_cmd);
+	install_element(CONFIG_NODE, &bgp_outq_watermark_cmd);
+	install_element(CONFIG_NODE, &no_bgp_outq_watermark_cmd);
 	install_element(CONFIG_NODE, &bgp_io_threads_cmd);
 	install_element(CONFIG_NODE, &no_bgp_io_threads_cmd);
 

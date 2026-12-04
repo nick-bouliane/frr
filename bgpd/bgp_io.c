@@ -156,7 +156,7 @@ static void bgp_process_writes(struct event *event)
 		 * for a long time.
 		 */
 		resume = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) &&
-			 stream_ring_count(connection->obuf) < bm->outq_limit;
+			 stream_ring_count(connection->obuf) < bgp_outq_peer_limit();
 		if (resume)
 			UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 
@@ -190,6 +190,9 @@ static void bgp_process_writes(struct event *event)
 					&connection->t_write);
 		}
 	}
+
+	if (atomic_load_explicit(&bm->outq_held, memory_order_relaxed))
+		bgp_outq_mark_release();
 
 	if (resume && !fatal)
 		BGP_UPDATE_GROUP_TIMER_ON(&connection->t_generate_updgrp_packets,

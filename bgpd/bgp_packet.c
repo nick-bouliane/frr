@@ -115,6 +115,210 @@ int64_t bgp_outq_full_now(void)
 }
 
 /*
+ * "bgp output-queue-watermark high H low L"
+ *
+ * A peer may have "bgp output-queue-limit" packets in its output queue before
+ * it stops taking the packets of its update subgroup, which is what stops the
+ * subgroup from building more. That is right for a peer that is slow while the
+ * others are not. When all peers are behind, as they are when packets are
+ * built faster than the network takes them, it is that many packets for each
+ * of them.
+ *
+ * So the packets in all output queues are counted. From the time there are H
+ * of them for each established peer, until there are no more than L, a peer
+ * may only have H in its queue.
+ */
+
+/* How many packets the main pthread queues between two looks at the total */
+#define BGP_OUTQ_MARK_CHECK 256
+
+static _Thread_local struct bgp_outq_slot *outq_slot;
+static _Thread_local bool outq_slot_shared;
+
+/* The packets in all output queues */
+uint32_t bgp_outq_total(void)
+{
+	uint32_t slots = atomic_load_explicit(&bm->outq_slots, memory_order_relaxed);
+	uint32_t total = 0;
+	uint32_t i;
+
+	for (i = 0; i < MIN(slots, (uint32_t)BGP_OUTQ_SLOTS); i++)
+		total += atomic_load_explicit(&bm->outq_slot[i].count, memory_order_relaxed);
+
+	/*
+	 * A packet that one pthread queued and another wrote may have been
+	 * seen in the slot of the second only.
+	 */
+	return (int32_t)total < 0 ? 0 : total;
+}
+
+/* Count the packets of an output queue; io_mtx is held */
+static void bgp_outq_total_update(struct peer_connection *connection, size_t count)
+{
+	uint32_t delta = (uint32_t)count - connection->outq_counted;
+	uint32_t idx;
+
+	if (!delta)
+		return;
+
+	connection->outq_counted = count;
+
+	if (!outq_slot) {
+		idx = atomic_fetch_add_explicit(&bm->outq_slots, 1, memory_order_relaxed);
+		if (idx >= BGP_OUTQ_SLOTS - 1) {
+			/* more pthreads than slots: the last one is for the rest */
+			idx = BGP_OUTQ_SLOTS - 1;
+			outq_slot_shared = true;
+		}
+		outq_slot = &bm->outq_slot[idx];
+	}
+
+	if (outq_slot_shared)
+		atomic_fetch_add_explicit(&outq_slot->count, delta, memory_order_relaxed);
+	else
+		atomic_store_explicit(&outq_slot->count,
+				      atomic_load_explicit(&outq_slot->count, memory_order_relaxed) +
+					      delta,
+				      memory_order_relaxed);
+}
+
+/* What a peer may have in its output queue now */
+uint32_t bgp_outq_peer_limit(void)
+{
+	uint32_t limit = bm->outq_limit;
+	uint32_t high = bm->outq_mark_high;
+
+	if (high && high < limit && atomic_load_explicit(&bm->outq_held, memory_order_relaxed))
+		limit = high;
+
+	return limit;
+}
+
+/*
+ * The peers are no longer held to the high mark. The ones that stopped at it
+ * are scheduled again by the I/O pthread when it has written for them, see
+ * bgp_process_writes(); do it here for the ones it writes nothing for.
+ */
+static void bgp_outq_mark_released(struct event *event)
+{
+	struct listnode *bnode, *node, *nnode;
+	struct peer_connection *connection;
+	struct peer *peer;
+	struct bgp *bgp;
+	bool resume;
+
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, bnode, bgp)) {
+		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
+			connection = peer->connection;
+			if (!connection || !peer_established(connection))
+				continue;
+
+			resume = false;
+			frr_with_mutex (&connection->io_mtx) {
+				if (CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) &&
+				    stream_ring_count(connection->obuf) < bgp_outq_peer_limit()) {
+					UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
+					resume = true;
+				}
+			}
+
+			if (resume)
+				BGP_UPDATE_GROUP_TIMER_ON(&connection->t_generate_updgrp_packets,
+							  bgp_generate_updgrp_packets);
+		}
+	}
+}
+
+/*
+ * Stop holding the peers to the high mark if the output queues have drained
+ * to the low one. Any pthread.
+ */
+void bgp_outq_mark_release(void)
+{
+	bool released = false;
+	int64_t now;
+
+	if (bm->outq_mark_high &&
+	    bgp_outq_total() > atomic_load_explicit(&bm->outq_total_low, memory_order_relaxed))
+		return;
+
+	frr_with_mutex (&bm->outq_full_mtx) {
+		if (atomic_load_explicit(&bm->outq_held, memory_order_relaxed)) {
+			atomic_store_explicit(&bm->outq_held, false, memory_order_relaxed);
+			now = bgp_outq_full_now();
+			if (now > bm->outq_held_since)
+				bm->outq_held_usec += now - bm->outq_held_since;
+			bm->outq_held_since = 0;
+			released = true;
+		}
+	}
+
+	if (released)
+		event_add_event(bm->master, bgp_outq_mark_released, NULL, 0, NULL);
+}
+
+/*
+ * Packets were added to output queues. Hold the peers to the high mark when
+ * the queues of all hold that many on average. Main pthread.
+ */
+void bgp_outq_mark_added(uint32_t packets)
+{
+	static uint32_t added;
+	uint32_t high, total;
+
+	added += packets;
+	if (added < BGP_OUTQ_MARK_CHECK)
+		return;
+	added = 0;
+
+	high = atomic_load_explicit(&bm->outq_total_high, memory_order_relaxed);
+	if (!high)
+		return;
+
+	total = bgp_outq_total();
+	if (total > bm->outq_total_peak)
+		bm->outq_total_peak = total;
+
+	if (atomic_load_explicit(&bm->outq_held, memory_order_relaxed)) {
+		bgp_outq_mark_release();
+		return;
+	}
+
+	if (total < high)
+		return;
+
+	frr_with_mutex (&bm->outq_full_mtx) {
+		if (!atomic_load_explicit(&bm->outq_held, memory_order_relaxed)) {
+			atomic_store_explicit(&bm->outq_held, true, memory_order_relaxed);
+			bm->outq_held_count++;
+			bm->outq_held_since = bgp_outq_full_now();
+		}
+	}
+}
+
+/* The marks or the number of established peers changed. Main pthread. */
+void bgp_outq_mark_update(void)
+{
+	uint64_t high = (uint64_t)bm->outq_mark_high * bm->outq_mark_peers;
+	uint64_t low = (uint64_t)bm->outq_mark_low * bm->outq_mark_peers;
+
+	atomic_store_explicit(&bm->outq_total_high, MIN(high, (uint64_t)INT32_MAX),
+			      memory_order_relaxed);
+	atomic_store_explicit(&bm->outq_total_low, MIN(low, (uint64_t)INT32_MAX),
+			      memory_order_relaxed);
+
+	if (atomic_load_explicit(&bm->outq_held, memory_order_relaxed))
+		bgp_outq_mark_release();
+}
+
+/* A peer is established, or no longer. Main pthread. */
+void bgp_outq_mark_peers(int change)
+{
+	bm->outq_mark_peers += change;
+	bgp_outq_mark_update();
+}
+
+/*
  * Account for the time that the output queue of a connection is full, given
  * the number of packets that it holds. To be called with io_mtx held when
  * packets were added to the queue or taken from it, by either thread.
@@ -138,6 +342,8 @@ void bgp_outq_full_update(struct peer_connection *connection, size_t count)
 	bool run = false, first = false;
 	uint64_t usec, run_usec;
 	int64_t now;
+
+	bgp_outq_total_update(connection, count);
 
 	if (count >= limit) {
 		if (connection->outq_full_since)
@@ -676,7 +882,7 @@ void bgp_generate_updgrp_packets(struct event *event)
 
 	frr_with_mutex (&connection->io_mtx) {
 		outq_full = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) ||
-			    stream_ring_count(connection->obuf) >= bm->outq_limit;
+			    stream_ring_count(connection->obuf) >= bgp_outq_peer_limit();
 		if (outq_full)
 			SET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 	}
@@ -821,11 +1027,13 @@ void bgp_generate_updgrp_packets(struct event *event)
 			bpacket_queue_advance_peer(paf);
 		}
 	} while (s && (++generated < wpq) &&
-		 (stream_ring_count(connection->obuf) <= bm->outq_limit) &&
+		 (stream_ring_count(connection->obuf) <= bgp_outq_peer_limit()) &&
 		 !event_should_yield(event));
 
-	if (generated)
+	if (generated) {
 		bgp_writes_on(connection);
+		bgp_outq_mark_added(generated);
+	}
 
 	UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 

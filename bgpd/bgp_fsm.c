@@ -2010,13 +2010,16 @@ void bgp_fsm_change_status(struct peer_connection *connection,
 
 	if (status == Established) {
 		bgp->established_peers++;
+		bgp_outq_mark_peers(1);
 		/* Reset the retry timer if we already established */
 		if (peer->connect)
 			peer->v_connect = peer->connect;
 		else
 			peer->v_connect = bgp->default_connect_retry;
-	} else if ((peer_established(connection)) && (status != Established))
+	} else if ((peer_established(connection)) && (status != Established)) {
 		bgp->established_peers--;
+		bgp_outq_mark_peers(-1);
+	}
 
 	if (bgp_debug_neighbor_events(peer)) {
 		struct vrf *vrf = vrf_lookup_by_id(bgp->vrf_id);

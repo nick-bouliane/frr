@@ -57,6 +57,12 @@ extern uint64_t bgp_outq_full_run(struct peer_connection *connection);
 extern void bgp_outq_full_discard(struct peer_connection *connection);
 extern void bgp_outq_full_peer_reset(struct peer *peer);
 extern void bgp_outq_full_summary_reset(void);
+extern uint32_t bgp_outq_total(void);
+extern uint32_t bgp_outq_peer_limit(void);
+extern void bgp_outq_mark_added(uint32_t packets);
+extern void bgp_outq_mark_release(void);
+extern void bgp_outq_mark_update(void);
+extern void bgp_outq_mark_peers(int change);
 extern struct stream *bgp_open_make(struct peer_connection *connection, uint16_t send_holdtime,
 				    as_t local_as, struct in_addr *id);
 extern void bgp_open_send(struct peer_connection *connection);
