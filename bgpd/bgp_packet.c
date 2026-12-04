@@ -4508,7 +4508,7 @@ void bgp_process_packet(struct event *event)
 		if (curr_connection_processed >= rpkt_quanta_old || yield) {
 			curr_connection_processed = 0;
 			frr_with_mutex (&bm->peer_connection_mtx) {
-				if (!peer_connection_fifo_member(&bm->connection_fifo, connection))
+				if (!peer_connection_fifo_anywhere(connection))
 					peer_connection_fifo_add_tail(&bm->connection_fifo,
 								      connection);
 				if (!yield)
@@ -4547,7 +4547,7 @@ void bgp_process_packet(struct event *event)
 		}
 		frr_with_mutex (&bm->peer_connection_mtx) {
 			if (more_work &&
-			    !peer_connection_fifo_member(&bm->connection_fifo, connection))
+			    !peer_connection_fifo_anywhere(connection))
 				peer_connection_fifo_add_tail(&bm->connection_fifo, connection);
 		}
 	}

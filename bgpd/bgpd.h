@@ -127,7 +127,7 @@ extern struct frr_pthread *bgp_pth_ka;
 extern struct frr_pthread *bgp_io_thread(const struct peer_connection *connection);
 
 /* FIFO list for peer connections */
-PREDECL_LIST(peer_connection_fifo);
+PREDECL_DLIST(peer_connection_fifo);
 
 /*
  * How often and for how long an output queue was full, that is, held as many
@@ -1713,7 +1713,13 @@ struct peer_connection {
 };
 
 /* Declare the FIFO list implementation */
-DECLARE_LIST(peer_connection_fifo, struct peer_connection, fifo_item);
+/*
+ * A list with links both ways: whether a connection is on it and taking a
+ * connection off it do not depend on the number of connections that are on
+ * it. The I/O pthreads ask for each packet that they read, with the mutex of
+ * the list held.
+ */
+DECLARE_DLIST(peer_connection_fifo, struct peer_connection, fifo_item);
 
 static inline enum connection_direction
 bgp_peer_get_connection_direction(const struct peer_connection *connection)

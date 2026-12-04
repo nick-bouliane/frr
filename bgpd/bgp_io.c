@@ -110,7 +110,7 @@ void bgp_reads_off(struct peer_connection *connection)
 	event_cancel_async(fpt->master, &connection->t_read, NULL);
 
 	frr_with_mutex (&bm->peer_connection_mtx) {
-		if (peer_connection_fifo_member(&bm->connection_fifo, connection))
+		if (peer_connection_fifo_anywhere(connection))
 			peer_connection_fifo_del(&bm->connection_fifo, connection);
 	}
 
@@ -346,7 +346,7 @@ done:
 			       &connection->t_read);
 	if (added_pkt) {
 		frr_with_mutex (&bm->peer_connection_mtx) {
-			if (!peer_connection_fifo_member(&bm->connection_fifo, connection))
+			if (!peer_connection_fifo_anywhere(connection))
 				peer_connection_fifo_add_tail(&bm->connection_fifo, connection);
 		}
 		event_add_event(bm->master, bgp_process_packet, NULL, 0, &bm->e_process_packet);

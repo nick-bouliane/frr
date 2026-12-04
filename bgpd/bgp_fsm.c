@@ -207,7 +207,7 @@ static struct peer *peer_xfer_conn(struct peer *from_peer)
 	event_cancel(&keeper->t_connect_check_w);
 
 	frr_with_mutex (&bm->peer_connection_mtx) {
-		if (peer_connection_fifo_member(&bm->connection_fifo, keeper))
+		if (peer_connection_fifo_anywhere(keeper))
 			peer_connection_fifo_del(&bm->connection_fifo, keeper);
 	}
 
@@ -352,7 +352,7 @@ static struct peer *peer_xfer_conn(struct peer *from_peer)
 	bgp_writes_on(keeper);
 
 	frr_with_mutex (&bm->peer_connection_mtx) {
-		if (!peer_connection_fifo_member(&bm->connection_fifo, keeper)) {
+		if (!peer_connection_fifo_anywhere(keeper)) {
 			peer_connection_fifo_add_tail(&bm->connection_fifo, keeper);
 		}
 	}
