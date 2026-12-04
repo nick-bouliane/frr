@@ -1870,7 +1870,17 @@ static int updgrp_policy_update_walkcb(struct update_group *updgrp, void *arg)
 		 */
 		SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
 
-		if (changed) {
+		if (changed && event_is_scheduled(subgrp->t_coalesce)) {
+			/*
+			 * This subgroup has announced nothing yet, and walks
+			 * the table when its coalesce timer expires, with the
+			 * policy as it is by then.  To walk the table now would
+			 * announce before the coalesce time, and give the
+			 * subgroup a version, after which it takes no more
+			 * peers.
+			 */
+			update_subgroup_set_needs_refresh(subgrp, 0);
+		} else if (changed) {
 			if (bgp_debug_update(NULL, NULL, updgrp, 0))
 				zlog_debug(
 					"u%" PRIu64 ":s%" PRIu64" announcing routes upon policy %s (type %d) change",
