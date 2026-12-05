@@ -111,6 +111,13 @@ struct event_loop {
 	pthread_mutex_t mtx;
 	pthread_t owner;
 
+	/*
+	 * poll_wait: the loop is in poll() and may stay there, so whoever gives it
+	 * something to do has to wake it. poll_woken: that was done. Both under mtx.
+	 */
+	bool poll_wait;
+	bool poll_woken;
+
 #if !EPOLL_ENABLED
 	nfds_t last_read;
 #endif
@@ -173,10 +180,19 @@ static int event_timer_cmp(const struct event *a, const struct event *b)
 
 DECLARE_HEAP(event_timer_list, struct event, timeritem, event_timer_cmp);
 
+/*
+ * Wake the loop up from poll(); to be called with its mutex held. A loop that
+ * is not waiting in poll() needs no waking: it looks at its events, its timers
+ * and its cancel requests, with the mutex held, before it waits again. That
+ * spares a system call each time that something is added to a busy loop.
+ */
 #define AWAKEN(m)                                                              \
 	do {                                                                   \
 		const unsigned char wakebyte = 0x01;                           \
-		write(m->io_pipe[1], &wakebyte, 1);                            \
+		if ((m)->poll_wait && !(m)->poll_woken) {                      \
+			(m)->poll_woken = true;                                \
+			write((m)->io_pipe[1], &wakebyte, 1);                  \
+		}                                                              \
 	} while (0)
 
 /* control variable for initializer */
@@ -2520,12 +2536,18 @@ static struct event *event_fetch_inner_loop(struct event_loop *m, struct event *
 	       m->handler.copycount * sizeof(struct pollfd));
 #endif
 
+	/* Whoever adds work from now on has to wake the loop if it may wait */
+	m->poll_wait = (tw != &zerotime || m->selectpoll_timeout > 0);
+	m->poll_woken = false;
+
 	pthread_mutex_unlock(&m->mtx);
 	{
 		eintr_p = false;
 		num = fd_poll(m, tw, &eintr_p);
 	}
 	pthread_mutex_lock(&m->mtx);
+
+	m->poll_wait = false;
 
 	/* Handle any errors received in poll()/epoll_wait() */
 	if (num < 0) {
