@@ -4942,7 +4942,13 @@ static wq_item_status meta_queue_process(struct work_queue *dummy, void *data)
 	 * attempt to allow this to run occasionally.  Let's run
 	 * something every 10 attempts to process the work queue.
 	 */
-	if (peers_on_fifo > 10 && total_runs % 10 != 0)
+	/*
+	 * EXPERIMENT: with tens of thousands of peers more than 10 of them
+	 * have a KEEPALIVE to process at any time, as soon as one pass of
+	 * the event loop takes more than a few milliseconds. Wait for the
+	 * input only when more than one peer in fifty has some.
+	 */
+	if (peers_on_fifo > MAX(10, bm->outq_mark_peers / 50) && total_runs % 10 != 0)
 		return WQ_QUEUE_BLOCKED;
 
 	for (i = 0; i < MQ_SIZE; i++)
