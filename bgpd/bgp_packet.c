@@ -495,12 +495,18 @@ void bgp_outq_full_summary_reset(void)
  * Push a packet onto the beginning of the peer's output queue.
  * This function acquires the peer's write mutex before proceeding.
  */
-static void bgp_packet_add_at(struct peer_connection *connection, struct stream *s, time_t now)
+/*
+ * Add packets to the output queue of a peer, all of them under one hold of
+ * the mutex of the queue, then check once that the peer takes what it is sent.
+ */
+static void bgp_packet_add_batch(struct peer_connection *connection, struct stream **batch,
+				 uint32_t count, time_t now)
 {
 	struct peer *peer = connection->peer;
 	intmax_t delta;
 	uint32_t holdtime;
 	intmax_t sendholdtime;
+	uint32_t i;
 
 	frr_with_mutex (&connection->io_mtx) {
 		/* if the queue is empty, reset the "last OK" timestamp to
@@ -510,7 +516,8 @@ static void bgp_packet_add_at(struct peer_connection *connection, struct stream 
 		if (!stream_ring_count(connection->obuf))
 			atomic_store_explicit(&connection->last_sendq_ok, now, memory_order_relaxed);
 
-		stream_ring_push(connection->obuf, s);
+		for (i = 0; i < count; i++)
+			stream_ring_push(connection->obuf, batch[i]);
 		bgp_outq_full_update(connection, stream_ring_count(connection->obuf));
 	}
 
@@ -549,7 +556,7 @@ static void bgp_packet_add_at(struct peer_connection *connection, struct stream 
 
 static void bgp_packet_add(struct peer_connection *connection, struct stream *s)
 {
-	bgp_packet_add_at(connection, s, monotime(NULL));
+	bgp_packet_add_batch(connection, &s, 1, monotime(NULL));
 }
 
 static struct stream *bgp_update_packet_eor(struct peer *peer, afi_t afi,
@@ -840,6 +847,9 @@ void bgp_generate_updgrp_packets(struct event *event)
 	afi_t afi;
 	safi_t safi;
 	time_t now;
+	/* packets taken for the peer and not on its queue yet */
+	struct stream *batch[64];
+	uint32_t batched = 0;
 
 	wpq = atomic_load_explicit(&peer->bgp->wpkt_quanta,
 				   memory_order_relaxed);
@@ -958,6 +968,15 @@ void bgp_generate_updgrp_packets(struct event *event)
 			 * yet.
 			 */
 			if (!next_pkt || !next_pkt->buffer) {
+				/*
+				 * What is sent from here on comes after the
+				 * packets that the peer has taken
+				 */
+				if (batched) {
+					bgp_packet_add_batch(connection, batch, batched, now);
+					batched = 0;
+				}
+
 				if (!event_is_scheduled(paf->t_announce_route)) {
 					/* If route-refresh BoRR message was
 					 * already sent and we are done with
@@ -1030,11 +1049,18 @@ void bgp_generate_updgrp_packets(struct event *event)
 			 * and advance peer */
 			s = bpacket_reformat_for_peer(next_pkt, paf);
 			assert(s);
-			bgp_packet_add_at(connection, s, now);
+			batch[batched++] = s;
+			if (batched == array_size(batch)) {
+				bgp_packet_add_batch(connection, batch, batched, now);
+				batched = 0;
+			}
 			bpacket_queue_advance_peer(paf);
 		}
 	} while (s && (++generated < wpq) &&
-		 (stream_ring_count(connection->obuf) <= bgp_outq_peer_limit()));
+		 (stream_ring_count(connection->obuf) + batched <= bgp_outq_peer_limit()));
+
+	if (batched)
+		bgp_packet_add_batch(connection, batch, batched, now);
 
 	if (generated) {
 		bgp_writes_on(connection);
