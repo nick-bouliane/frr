@@ -75,16 +75,55 @@ struct bgp_nexthop_cache *bnc_new(struct bgp_nexthop_cache_head *tree,
 	return bnc;
 }
 
+/*
+ * Whether the tree of bnc holds another entry for the prefix of bnc, which is
+ * one with another color or another interface.
+ *
+ * The tree is sorted by color, then by interface, then by prefix. The entries
+ * of one color and one interface are looked up, not walked: a route server has
+ * one entry for each of its peers, nearly all of them with no color and no
+ * interface, and this is asked for each peer that is deleted.
+ */
 bool bnc_existing_for_prefix(struct bgp_nexthop_cache *bnc)
 {
-	struct bgp_nexthop_cache *bnc_tmp;
+	struct bgp_nexthop_cache key = {};
+	struct bgp_nexthop_cache *iter, *next, *found;
 
-	frr_each (bgp_nexthop_cache, bnc->tree, bnc_tmp) {
-		if (bnc_tmp == bnc)
+	iter = bgp_nexthop_cache_first(bnc->tree);
+	while (iter) {
+		next = bgp_nexthop_cache_next(bnc->tree, iter);
+		if (!next || next->srte_color != iter->srte_color ||
+		    next->ifindex_ipv6_ll != iter->ifindex_ipv6_ll) {
+			/* the only entry of its color and interface */
+			if (iter != bnc && prefix_cmp(&bnc->prefix, &iter->prefix) == 0)
+				return true;
+			iter = next;
 			continue;
-		if (prefix_cmp(&bnc->prefix, &bnc_tmp->prefix) == 0)
+		}
+
+		key.srte_color = iter->srte_color;
+		key.ifindex_ipv6_ll = iter->ifindex_ipv6_ll;
+		key.prefix = bnc->prefix;
+		found = bgp_nexthop_cache_find(bnc->tree, &key);
+		if (found && found != bnc)
 			return true;
+
+		/*
+		 * The first entry of the next color and interface: no prefix
+		 * sorts before the one that is all zeroes.
+		 */
+		memset(&key.prefix, 0, sizeof(key.prefix));
+		if (key.ifindex_ipv6_ll < INT_MAX) {
+			key.ifindex_ipv6_ll++;
+		} else if (key.srte_color < UINT32_MAX) {
+			key.srte_color++;
+			key.ifindex_ipv6_ll = INT_MIN;
+		} else {
+			break;
+		}
+		iter = bgp_nexthop_cache_find_gteq(bnc->tree, &key);
 	}
+
 	return false;
 }
 
