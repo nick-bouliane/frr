@@ -898,7 +898,13 @@ void bgp_generate_updgrp_packets(struct event *event)
 	bool outq_full;
 
 	frr_with_mutex (&connection->io_mtx) {
+		/*
+		 * While the peers are held to the high mark none is given
+		 * anything: they stay where they are in the packets of their
+		 * subgroup, and go on together when the hold ends.
+		 */
 		outq_full = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) ||
+			    atomic_load_explicit(&bm->outq_held, memory_order_relaxed) ||
 			    stream_ring_count(connection->obuf) >= bgp_outq_peer_limit();
 		if (outq_full)
 			SET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);

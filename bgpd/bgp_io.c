@@ -170,6 +170,7 @@ static void bgp_process_writes(struct event *event)
 		 * for a long time.
 		 */
 		resume = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) &&
+			 !atomic_load_explicit(&bm->outq_held, memory_order_relaxed) &&
 			 stream_ring_count(connection->obuf) < bgp_outq_peer_limit();
 		if (resume)
 			UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
