@@ -462,6 +462,8 @@ unsigned int bpacket_queue_length(struct bpacket_queue *q);
 unsigned int bpacket_queue_hwm_length(struct bpacket_queue *q);
 bool bpacket_queue_is_full(struct bgp *bgp, struct bpacket_queue *q);
 extern void bpacket_queue_advance_peer(struct peer_af *paf);
+extern void bpacket_queue_advance_peer_lazy(struct peer_af *paf);
+extern void bpacket_queue_advance_peer_done(struct peer_af *paf);
 extern void bpacket_queue_remove_peer(struct peer_af *paf);
 extern void subgroup_packet_queue_resume(struct update_subgroup *subgrp);
 extern void subgroup_packet_queue_shrunk(struct update_subgroup *subgrp);

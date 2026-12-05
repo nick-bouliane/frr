@@ -850,6 +850,12 @@ void bgp_generate_updgrp_packets(struct event *event)
 	/* packets taken for the peer and not on its queue yet */
 	struct stream *batch[64];
 	uint32_t batched = 0;
+	/* the address families of the peer, and the ones where it took packets */
+	struct peer_af *pafs[BGP_AF_MAX];
+	bool moved[BGP_AF_MAX];
+	uint32_t npaf = 0;
+	uint32_t i;
+	enum bgp_af_index index;
 
 	wpq = atomic_load_explicit(&peer->bgp->wpkt_quanta,
 				   memory_order_relaxed);
@@ -917,13 +923,22 @@ void bgp_generate_updgrp_packets(struct event *event)
 	 */
 	now = monotime(NULL);
 
-	do {
-		enum bgp_af_index index;
+	/*
+	 * The address families of the peer are looked up once: not one comes or
+	 * goes here.
+	 */
+	for (index = BGP_AF_START; index < BGP_AF_MAX; index++) {
+		if (peer->peer_af_array[index]) {
+			moved[npaf] = false;
+			pafs[npaf++] = peer->peer_af_array[index];
+		}
+	}
 
+	do {
 		s = NULL;
-		for (index = BGP_AF_START; index < BGP_AF_MAX; index++) {
-			paf = peer->peer_af_array[index];
-			if (!paf || !PAF_SUBGRP(paf))
+		for (i = 0; i < npaf; i++) {
+			paf = pafs[i];
+			if (!PAF_SUBGRP(paf))
 				continue;
 
 			afi = paf->afi;
@@ -945,6 +960,19 @@ void bgp_generate_updgrp_packets(struct event *event)
 				continue;
 
 			next_pkt = paf->next_pkt_to_send;
+
+			/*
+			 * At the end of the queue: the peer goes on the list
+			 * of that packet, and the packets that it was the last
+			 * to take go away, before more packets are made.
+			 */
+			if (moved[i] && (!next_pkt || !next_pkt->buffer)) {
+				moved[i] = false;
+				bpacket_queue_advance_peer_done(paf);
+				if (!PAF_SUBGRP(paf))
+					continue;
+				next_pkt = paf->next_pkt_to_send;
+			}
 
 			/*
 			 * Try to generate a packet for the peer if we are at
@@ -1054,10 +1082,16 @@ void bgp_generate_updgrp_packets(struct event *event)
 				bgp_packet_add_batch(connection, batch, batched, now);
 				batched = 0;
 			}
-			bpacket_queue_advance_peer(paf);
+			bpacket_queue_advance_peer_lazy(paf);
+			moved[i] = true;
 		}
 	} while (s && (++generated < wpq) &&
 		 (stream_ring_count(connection->obuf) + batched <= bgp_outq_peer_limit()));
+
+	for (i = 0; i < npaf; i++) {
+		if (moved[i])
+			bpacket_queue_advance_peer_done(pafs[i]);
+	}
 
 	if (batched)
 		bgp_packet_add_batch(connection, batch, batched, now);

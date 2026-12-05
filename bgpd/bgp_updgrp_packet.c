@@ -283,6 +283,42 @@ void bpacket_queue_advance_peer(struct peer_af *paf)
 }
 
 /*
+ * As bpacket_queue_advance_peer() for a peer that takes many packets in a row:
+ * the peer has taken its next packet, and it stays on the list of the packet
+ * that it was on. Each move from the list of a packet to the list of the next
+ * one writes to the peers next to it on both lists, which are not in the cache
+ * of the CPU. bpacket_queue_advance_peer_done() is to be called before anything
+ * else looks at the queue.
+ */
+void bpacket_queue_advance_peer_lazy(struct peer_af *paf)
+{
+	struct bpacket *old_pkt = paf->next_pkt_to_send;
+
+	if (old_pkt->buffer == NULL)
+		/* Already at end of list */
+		return;
+
+	paf->next_pkt_to_send = TAILQ_NEXT(old_pkt, pkt_train);
+}
+
+/*
+ * The peer goes on the list of the packet that it is at, after
+ * bpacket_queue_advance_peer_lazy(); the packets that it was the last to take
+ * are deleted.
+ */
+void bpacket_queue_advance_peer_done(struct peer_af *paf)
+{
+	LIST_REMOVE(paf, pkt_train);
+	bpacket_add_peer(paf->next_pkt_to_send, paf);
+
+	if (!bpacket_queue_compact(PAF_PKTQ(paf)))
+		return;
+
+	subgroup_packet_queue_shrunk(paf->subgroup);
+	update_subgroup_check_merge(paf->subgroup, "advanced peer in queue");
+}
+
+/*
  * subgroup_packet_queue_resume
  *
  * Peers that have sent everything that is in the packet queue of their
