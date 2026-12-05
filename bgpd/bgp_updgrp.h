@@ -115,6 +115,16 @@ struct bpacket {
 	uint32_t fanout_partial_key;
 
 	/*
+	 * Whether buffer is what every peer of the subgroup is sent, which is
+	 * decided when the first of them takes the packet. See
+	 * bpacket_nh_verdict().
+	 */
+#define BPACKET_NH_UNDECIDED 0
+#define BPACKET_NH_SAME	     1
+#define BPACKET_NH_PER_PEER  2
+	uint8_t nh_verdict;
+
+	/*
 	 * Copies of buffer that differ in the MED only, for the peers that
 	 * nexthop-fanout sends another MED than the one in buffer. The peers
 	 * that are sent the same MED share one, like the others share buffer.

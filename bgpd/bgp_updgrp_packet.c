@@ -445,6 +445,78 @@ static struct stream *bpacket_med_variant(struct bpacket *pkt, size_t offset, ui
 }
 
 /*
+ * Whether the packet is sent as it is to every peer of its subgroup, or has
+ * to be looked at for each peer.
+ *
+ * What bpacket_reformat_for_peer() does to a packet depends on the packet and
+ * on the peer. Of the peer it reads whether it is an EBGP peer, its outbound
+ * route-map, its next-hop-unchanged flag and whether extended next hop was
+ * negotiated, which are all part of the key of an update group and so the
+ * same for all the peers of the subgroup, and its own address, which is put
+ * in the packet when the next hop has to change. So when the packet and these
+ * say that the next hop does not change, it does not change for any of the
+ * peers, and none of them has to be looked at.
+ *
+ * Only the IPv4 next hops are decided here; a packet with another one is
+ * looked at for each peer, like before.
+ */
+static uint8_t bpacket_nh_verdict(struct bpacket *pkt, struct peer_af *paf)
+{
+	struct peer *peer = PAF_PEER(paf);
+	bpacket_attr_vec *vec = &pkt->arr.entries[BGP_ATTR_VEC_NH];
+	struct in_addr v4nh;
+	size_t offset_nh;
+	uint8_t nhlen;
+
+	/* nexthop-fanout: the MED depends on the peer */
+	if (pkt->fanout_key_valid &&
+	    CHECK_FLAG(pkt->arr.entries[BGP_ATTR_VEC_MED].flags, BPKT_ATTRVEC_FLAGS_UPDATED))
+		return BPACKET_NH_PER_PEER;
+
+	/* No next hop to look at: a withdraw, an End-of-RIB */
+	if (!CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_UPDATED))
+		return BPACKET_NH_SAME;
+
+	if (peer_cap_enhe(peer, paf->afi, paf->safi))
+		return BPACKET_NH_PER_PEER;
+
+	nhlen = stream_getc_from(pkt->buffer, vec->offset);
+	if (nhlen == BGP_ATTR_NHLEN_IPV4)
+		offset_nh = vec->offset + 1;
+	else if (nhlen == BGP_ATTR_NHLEN_VPNV4)
+		offset_nh = vec->offset + 1 + 8;
+	else
+		return BPACKET_NH_PER_PEER;
+
+	/* "set ip next-hop peer-address": the address of the peer goes in */
+	if (CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_NH_PEER_ADDRESS))
+		return BPACKET_NH_PER_PEER;
+
+	/* No next hop yet: the address of the peer goes in */
+	stream_get_from(&v4nh, pkt->buffer, offset_nh, IPV4_MAX_BYTELEN);
+	if (v4nh.s_addr == INADDR_ANY)
+		return BPACKET_NH_PER_PEER;
+
+	/* The next hop that a route-map set stays */
+	if ((CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_IPV4_NH_CHANGED) ||
+	     CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_VPNV4_NH_CHANGED)) &&
+	    (peer->sort != BGP_PEER_EBGP || ROUTE_MAP_OUT(&peer->filter[paf->afi][paf->safi])))
+		return BPACKET_NH_SAME;
+
+	/*
+	 * Any other stays for a peer that is not EBGP, and for an EBGP one that
+	 * is to be sent the next hop unchanged; else it depends on the network
+	 * that the peer is on.
+	 */
+	if (peer->sort != BGP_PEER_EBGP ||
+	    CHECK_FLAG(vec->flags, BPKT_ATTRVEC_FLAGS_RMAP_NH_UNCHANGED) ||
+	    peer_af_flag_check(peer, paf->afi, paf->safi, PEER_FLAG_NEXTHOP_UNCHANGED))
+		return BPACKET_NH_SAME;
+
+	return BPACKET_NH_PER_PEER;
+}
+
+/*
  * Get the packet to send to a peer out of a packet of its subgroup.
  *
  * The packet of the subgroup carries the next hop that the attributes had
@@ -468,6 +540,21 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 	bpacket_attr_vec *vec;
 	struct peer *peer;
 	struct bgp_filter *filter;
+	bool same = false;
+
+	/*
+	 * Nearly every packet is sent as it is to every peer of the subgroup.
+	 * That is decided once for the packet, and nothing of the peer is read
+	 * for the others. With update debugging on, each peer is looked at as
+	 * before, which also checks what was decided.
+	 */
+	if (pkt->nh_verdict == BPACKET_NH_UNDECIDED)
+		pkt->nh_verdict = bpacket_nh_verdict(pkt, paf);
+	if (pkt->nh_verdict == BPACKET_NH_SAME) {
+		if (!BGP_DEBUG(update, UPDATE_OUT) && !BGP_DEBUG(update, UPDATE_PREFIX))
+			return bpacket_buffer_ref(pkt, paf);
+		same = true;
+	}
 
 	peer = PAF_PEER(paf);
 
@@ -763,6 +850,10 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				   PAF_SUBGRP(paf)->update_group->id,
 				   PAF_SUBGRP(paf)->id, peer->host, mod_v4nh);
 	}
+
+	if (same && s != pkt->buffer)
+		zlog_err("%s: %pBP is sent another next hop than the one decided for its subgroup",
+			 __func__, peer);
 
 	/* The next hop in the packet did not have to change for this peer, share it */
 	if (s == pkt->buffer)
