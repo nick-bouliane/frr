@@ -194,6 +194,15 @@ static void bgp_process_writes(struct event *event)
 	if (atomic_load_explicit(&bm->outq_held, memory_order_relaxed))
 		bgp_outq_mark_release();
 
+	/*
+	 * Nothing more is built for anyone once bgpd is going down. The main
+	 * pthread deletes the peers then and does not run its events, and each
+	 * event left for it is one more that the cancelling of the events of a
+	 * peer has to walk past, for every peer.
+	 */
+	if (bm->terminating)
+		return;
+
 	if (resume && !fatal)
 		BGP_UPDATE_GROUP_TIMER_ON(&connection->t_generate_updgrp_packets,
 					  bgp_generate_updgrp_packets);
