@@ -495,7 +495,7 @@ void bgp_outq_full_summary_reset(void)
  * Push a packet onto the beginning of the peer's output queue.
  * This function acquires the peer's write mutex before proceeding.
  */
-static void bgp_packet_add(struct peer_connection *connection, struct stream *s)
+static void bgp_packet_add_at(struct peer_connection *connection, struct stream *s, time_t now)
 {
 	struct peer *peer = connection->peer;
 	intmax_t delta;
@@ -508,15 +508,13 @@ static void bgp_packet_add(struct peer_connection *connection, struct stream *s)
 		 * after it'll get confused
 		 */
 		if (!stream_ring_count(connection->obuf))
-			atomic_store_explicit(&connection->last_sendq_ok, monotime(NULL),
-					      memory_order_relaxed);
+			atomic_store_explicit(&connection->last_sendq_ok, now, memory_order_relaxed);
 
 		stream_ring_push(connection->obuf, s);
 		bgp_outq_full_update(connection, stream_ring_count(connection->obuf));
 	}
 
-	delta = monotime(NULL) -
-		atomic_load_explicit(&connection->last_sendq_ok, memory_order_relaxed);
+	delta = now - atomic_load_explicit(&connection->last_sendq_ok, memory_order_relaxed);
 
 	if (CHECK_FLAG(peer->flags, PEER_FLAG_TIMER))
 		holdtime = atomic_load_explicit(&peer->holdtime, memory_order_relaxed);
@@ -541,12 +539,17 @@ static void bgp_packet_add(struct peer_connection *connection, struct stream *s)
 			 peer, sendholdtime);
 		event_add_event(bm->master, bgp_event_stop_with_notify, connection, 0,
 				&connection->t_stop_with_notify);
-	} else if (delta > (intmax_t)holdtime && monotime(NULL) - connection->last_sendq_warn > 5) {
+	} else if (delta > (intmax_t)holdtime && now - connection->last_sendq_warn > 5) {
 		flog_warn(EC_BGP_SENDQ_STUCK_WARN,
 			  "%pBP has not made any SendQ progress for 1 holdtime (%us), peer overloaded?",
 			  peer, holdtime);
-		connection->last_sendq_warn = monotime(NULL);
+		connection->last_sendq_warn = now;
 	}
+}
+
+static void bgp_packet_add(struct peer_connection *connection, struct stream *s)
+{
+	bgp_packet_add_at(connection, s, monotime(NULL));
 }
 
 static struct stream *bgp_update_packet_eor(struct peer *peer, afi_t afi,
@@ -775,8 +778,7 @@ static void bgp_write_proceed_actions(struct peer_connection *connection)
 
 		next_pkt = paf->next_pkt_to_send;
 		if (next_pkt && next_pkt->buffer) {
-			BGP_TIMER_ON(connection->t_generate_updgrp_packets,
-				     bgp_generate_updgrp_packets, 0);
+			BGP_UPDGRP_EVENT_ON(connection);
 			return;
 		}
 
@@ -785,8 +787,7 @@ static void bgp_write_proceed_actions(struct peer_connection *connection)
 		 * that need to be generated? */
 		if (subgroup_packets_to_build(subgrp)) {
 			if (!bpacket_queue_is_full(SUBGRP_INST(subgrp), SUBGRP_PKTQ(subgrp))) {
-				BGP_TIMER_ON(connection->t_generate_updgrp_packets,
-					     bgp_generate_updgrp_packets, 0);
+				BGP_UPDGRP_EVENT_ON(connection);
 				return;
 			}
 
@@ -815,8 +816,7 @@ static void bgp_write_proceed_actions(struct peer_connection *connection)
 			    && !CHECK_FLAG(peer->af_sflags[afi][safi],
 					   PEER_STATUS_EOR_SEND)
 			    && safi != SAFI_MPLS_VPN) {
-				BGP_TIMER_ON(connection->t_generate_updgrp_packets,
-					     bgp_generate_updgrp_packets, 0);
+				BGP_UPDGRP_EVENT_ON(connection);
 				return;
 			}
 		}
@@ -839,6 +839,7 @@ void bgp_generate_updgrp_packets(struct event *event)
 	uint32_t generated = 0;
 	afi_t afi;
 	safi_t safi;
+	time_t now;
 
 	wpq = atomic_load_explicit(&peer->bgp->wpkt_quanta,
 				   memory_order_relaxed);
@@ -899,6 +900,12 @@ void bgp_generate_updgrp_packets(struct event *event)
 		UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 		return;
 	}
+
+	/*
+	 * One reading of the clock for the packets taken here, which are
+	 * wpq at most: the time of each is only needed to the second.
+	 */
+	now = monotime(NULL);
 
 	do {
 		enum bgp_af_index index;
@@ -1016,19 +1023,18 @@ void bgp_generate_updgrp_packets(struct event *event)
 			}
 
 			/* Update packet send time */
-			peer->pkt_stime[afi][safi] = monotime(NULL);
+			peer->pkt_stime[afi][safi] = now;
 
 			/* Found a packet template to send, overwrite
 			 * packet with appropriate attributes from peer
 			 * and advance peer */
 			s = bpacket_reformat_for_peer(next_pkt, paf);
 			assert(s);
-			bgp_packet_add(connection, s);
+			bgp_packet_add_at(connection, s, now);
 			bpacket_queue_advance_peer(paf);
 		}
 	} while (s && (++generated < wpq) &&
-		 (stream_ring_count(connection->obuf) <= bgp_outq_peer_limit()) &&
-		 !event_should_yield(event));
+		 (stream_ring_count(connection->obuf) <= bgp_outq_peer_limit()));
 
 	if (generated) {
 		bgp_writes_on(connection);

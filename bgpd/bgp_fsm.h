@@ -37,8 +37,19 @@ enum bgp_fsm_state_progress {
 						     peer->bgp),                  \
 					     (T));                                    \
 		else                                                                  \
-			event_add_timer_msec(bm->master, (F), connection, 0,          \
-					     (T));                                    \
+			event_add_event(bm->master, (F), connection, 0, (T));                                    \
+	} while (0)
+
+/*
+ * Have a connection take the packets of its update subgroups when the event
+ * loop comes around; an event, since a timer of no time costs a reading of
+ * the clock and a place in the heap of timers.
+ */
+#define BGP_UPDGRP_EVENT_ON(C)                                                        \
+	do {                                                                          \
+		if ((C)->status != Deleted)                                           \
+			event_add_event(bm->master, bgp_generate_updgrp_packets, (C), 0,  \
+					&(C)->t_generate_updgrp_packets);                 \
 	} while (0)
 
 #define BGP_MSEC_JITTER 10

@@ -2606,10 +2606,8 @@ void subgroup_trigger_write(struct update_subgroup *subgrp)
 		struct peer_connection *connection = paf->peer->connection;
 
 		if (peer_established(connection))
-			event_add_timer_msec(bm->master,
-					     bgp_generate_updgrp_packets,
-					     connection, 0,
-					     &connection->t_generate_updgrp_packets);
+			event_add_event(bm->master, bgp_generate_updgrp_packets, connection, 0,
+					&connection->t_generate_updgrp_packets);
 	}
 
 	/* Nobody is left waiting for room in the packet queue. */
