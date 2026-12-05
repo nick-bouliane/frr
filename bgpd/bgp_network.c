@@ -441,70 +441,19 @@ static const char *bgp_peer_active2str(enum bgp_peer_active active)
 	return "ERROR";
 }
 
-/* Accept bgp connection. */
-static void bgp_accept(struct event *event)
+/*
+ * A connection that a listener accepted: find the peer it is for, or make the
+ * peer of a dynamic neighbor, and start the session.
+ */
+static void bgp_accept_connection(struct bgp_listener *listener, struct bgp *bgp, int bgp_sock,
+				  const union sockunion *from)
 {
-	int bgp_sock;
-	int accept_sock;
-	union sockunion su;
-	struct bgp_listener *listener = EVENT_ARG(event);
+	union sockunion su = *from;
 	struct peer *doppelganger, *peer;
 	struct peer_connection *connection, *incoming;
 	char buf[SU_ADDRSTRLEN];
-	struct bgp *bgp = NULL;
 	enum bgp_peer_active active;
 
-	sockunion_init(&su);
-
-	bgp = bgp_lookup_by_name(listener->name);
-
-	/* Register accept event. */
-	accept_sock = EVENT_FD(event);
-	if (accept_sock < 0) {
-		flog_err_sys(EC_LIB_SOCKET,
-			     "[Error] BGP accept socket fd is negative: %d",
-			     accept_sock);
-		return;
-	}
-
-	event_add_read(bm->master, bgp_accept, listener, accept_sock,
-		       &listener->event);
-
-	/* Accept client connection. */
-	bgp_sock = sockunion_accept(accept_sock, &su);
-	int save_errno = errno;
-	if (bgp_sock < 0) {
-		if (save_errno == EINVAL) {
-			struct vrf *vrf =
-				bgp ? vrf_lookup_by_id(bgp->vrf_id) : NULL;
-
-			/*
-			 * It appears that sometimes, when VRFs are deleted on
-			 * the system, it takes a little while for us to get
-			 * notified about that. In the meantime we endlessly
-			 * loop on accept(), because the socket, having been
-			 * bound to a now-deleted VRF device, is in some weird
-			 * state which causes accept() to fail.
-			 *
-			 * To avoid this, if we see accept() fail with EINVAL,
-			 * we cancel ourselves and trust that when the VRF
-			 * deletion notification comes in the event handler for
-			 * that will take care of cleaning us up.
-			 */
-			flog_err_sys(
-				EC_LIB_SOCKET,
-				"[Error] accept() failed with error \"%s\" on BGP listener socket %d for BGP instance in VRF \"%s\"; refreshing socket",
-				safe_strerror(save_errno), accept_sock,
-				VRF_LOGNAME(vrf));
-			event_cancel(&listener->event);
-		} else {
-			flog_err_sys(
-				EC_LIB_SOCKET,
-				"[Error] BGP socket accept failed (%s); retrying",
-				safe_strerror(save_errno));
-		}
-		return;
-	}
 	set_nonblocking(bgp_sock);
 
 	/* Obtain BGP instance this connection is meant for.
@@ -765,6 +714,95 @@ static void bgp_accept(struct event *event)
 	 * massage the event system to make things happy
 	 */
 	bgp_nht_interface_events(doppelganger);
+}
+
+/*
+ * How many connections are accepted for one read event of a listener, at
+ * most. The event loop comes back to a listener only after every event that
+ * is ready has run. With one connection for each event, the peers that
+ * connect while bgpd is busy wait in the listen queue, and are refused once
+ * it is full.
+ */
+#define BGP_ACCEPT_BATCH 64
+
+/* Accept bgp connection. */
+static void bgp_accept(struct event *event)
+{
+	int bgp_sock;
+	int accept_sock;
+	union sockunion su;
+	struct bgp_listener *listener = EVENT_ARG(event);
+	struct bgp *bgp = NULL;
+	struct pollfd pfd;
+	int accepted;
+
+	bgp = bgp_lookup_by_name(listener->name);
+
+	/* Register accept event. */
+	accept_sock = EVENT_FD(event);
+	if (accept_sock < 0) {
+		flog_err_sys(EC_LIB_SOCKET,
+			     "[Error] BGP accept socket fd is negative: %d",
+			     accept_sock);
+		return;
+	}
+
+	event_add_read(bm->master, bgp_accept, listener, accept_sock,
+		       &listener->event);
+
+	for (accepted = 0; accepted < BGP_ACCEPT_BATCH; accepted++) {
+		/*
+		 * The event says that there is a first one. The listener blocks
+		 * when there is none: look before each of the others.
+		 */
+		if (accepted) {
+			pfd.fd = accept_sock;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			if (poll(&pfd, 1, 0) <= 0 || !CHECK_FLAG(pfd.revents, POLLIN))
+				break;
+		}
+
+		sockunion_init(&su);
+
+		/* Accept client connection. */
+		bgp_sock = sockunion_accept(accept_sock, &su);
+		int save_errno = errno;
+		if (bgp_sock < 0) {
+			if (save_errno == EINVAL) {
+				struct vrf *vrf =
+					bgp ? vrf_lookup_by_id(bgp->vrf_id) : NULL;
+
+				/*
+				 * It appears that sometimes, when VRFs are deleted on
+				 * the system, it takes a little while for us to get
+				 * notified about that. In the meantime we endlessly
+				 * loop on accept(), because the socket, having been
+				 * bound to a now-deleted VRF device, is in some weird
+				 * state which causes accept() to fail.
+				 *
+				 * To avoid this, if we see accept() fail with EINVAL,
+				 * we cancel ourselves and trust that when the VRF
+				 * deletion notification comes in the event handler for
+				 * that will take care of cleaning us up.
+				 */
+				flog_err_sys(
+					EC_LIB_SOCKET,
+					"[Error] accept() failed with error \"%s\" on BGP listener socket %d for BGP instance in VRF \"%s\"; refreshing socket",
+					safe_strerror(save_errno), accept_sock,
+					VRF_LOGNAME(vrf));
+				event_cancel(&listener->event);
+			} else {
+				flog_err_sys(
+					EC_LIB_SOCKET,
+					"[Error] BGP socket accept failed (%s); retrying",
+					safe_strerror(save_errno));
+			}
+			return;
+		}
+
+		bgp_accept_connection(listener, bgp, bgp_sock, &su);
+	}
 }
 
 /* BGP socket bind. */
