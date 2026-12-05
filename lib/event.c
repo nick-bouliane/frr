@@ -195,6 +195,20 @@ DECLARE_HEAP(event_timer_list, struct event, timeritem, event_timer_cmp);
 		}                                                              \
 	} while (0)
 
+#if EPOLL_ENABLED
+/*
+ * epoll_wait() does not tell about regular files: their events are taken each
+ * time that it returns with something else. So an event added for a regular
+ * file must make it return, wherever the loop is now. The byte stays in the
+ * pipe until the loop has been through epoll_wait().
+ */
+#define AWAKEN_ALWAYS(m)                                                       \
+	do {                                                                   \
+		const unsigned char wakebyte = 0x01;                           \
+		write((m)->io_pipe[1], &wakebyte, 1);                          \
+	} while (0)
+#endif
+
 /* control variable for initializer */
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 pthread_key_t thread_current;
@@ -1244,7 +1258,7 @@ done:
  * Helper for event add read/write on epoll platforms; we expect the loop's lock
  * to be held.
  */
-static void add_epoll_rw_helper(struct event_loop *m, int fd, int dir)
+static bool add_epoll_rw_helper(struct event_loop *m, int fd, int dir)
 {
 	struct frr_epoll_event set_ev = {};
 	struct frr_epoll_event *hash_ev, *tmp_ev;
@@ -1327,6 +1341,9 @@ static void add_epoll_rw_helper(struct event_loop *m, int fd, int dir)
 		 */
 		assert(tmp_ev == NULL);
 	}
+
+	/* the caller has to know about a regular file, see AWAKEN_ALWAYS() */
+	return is_regular;
 }
 #endif /* EPOLL */
 
@@ -1358,7 +1375,8 @@ void _event_add_read_write(const struct xref_eventsched *xref,
 			break;
 
 #if EPOLL_ENABLED
-		add_epoll_rw_helper(m, fd, dir);
+		if (add_epoll_rw_helper(m, fd, dir))
+			AWAKEN_ALWAYS(m);
 #else
 		/* default to a new pollfd */
 		nfds_t queuepos = m->handler.pfdcount;
