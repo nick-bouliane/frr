@@ -123,6 +123,20 @@ void bgp_reads_off(struct peer_connection *connection)
 	UNSET_FLAG(connection->thread_flags, PEER_THREAD_READS_ON);
 }
 
+void bgp_io_pause(struct peer_connection *connection)
+{
+	struct frr_pthread *fpt = bgp_io_thread(connection);
+
+	assert(fpt->running);
+
+	/*
+	 * Each call returns once the I/O thread has been through its list of
+	 * things to cancel, which it does between two events.
+	 */
+	event_cancel_async(fpt->master, &connection->t_read, NULL);
+	event_cancel_async(fpt->master, &connection->t_write, NULL);
+}
+
 /* Thread internal functions ----------------------------------------------- */
 
 /*

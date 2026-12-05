@@ -194,6 +194,15 @@ static struct peer *peer_xfer_conn(struct peer *from_peer)
 	 */
 	bgp_keepalives_off(keeper);
 
+	/*
+	 * The I/O pthread may be reading or writing for the keeper right now.
+	 * It took from_peer as the peer of the keeper when it started, and
+	 * from_peer is deleted soon after the keeper is given to peer: wait
+	 * for it to be done. bgp_reads_on() and bgp_writes_on() below have it
+	 * start again, with peer.
+	 */
+	bgp_io_pause(keeper);
+
 	event_cancel(&going_away->t_routeadv);
 	event_cancel(&going_away->t_connect);
 	event_cancel(&going_away->t_delayopen);

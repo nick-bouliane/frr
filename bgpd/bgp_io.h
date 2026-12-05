@@ -89,4 +89,16 @@ extern void bgp_reads_on(struct peer_connection *connection);
  */
 extern void bgp_reads_off(struct peer_connection *connection);
 
+/**
+ * Waits until the I/O thread is done with a connection, and has it leave the
+ * connection alone until bgp_reads_on() and bgp_writes_on() are called.
+ *
+ * What is in the buffers of the connection stays there. After this function
+ * returns, the I/O thread uses nothing of the connection and nothing of its
+ * peer, so the connection can be given to another peer.
+ *
+ * @param connection - The connection to leave alone
+ */
+extern void bgp_io_pause(struct peer_connection *connection);
+
 #endif /* _FRR_BGP_IO_H */
