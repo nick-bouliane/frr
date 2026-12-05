@@ -31,7 +31,7 @@ DECLARE_MGROUP(ZEBRA);
 
 DECLARE_MTYPE(RE);
 
-PREDECL_LIST(rnh_list);
+PREDECL_DLIST(rnh_list);
 PREDECL_RBTREE_UNIQ(rnh_rbtree);
 
 /* Nexthop structure. */
@@ -66,6 +66,8 @@ struct rnh {
 	 */
 	bool filtered;
 
+	/* the route that has this entry on its list, if one has */
+	struct rib_dest_t_ *nht_dest;
 	struct rnh_list_item rnh_list_item;
 
 	struct rnh_rbtree_item rnh_rbtree_item;
@@ -256,7 +258,7 @@ typedef struct rib_dest_t_ {
 
 } rib_dest_t;
 
-DECLARE_LIST(rnh_list, struct rnh, rnh_list_item);
+DECLARE_DLIST(rnh_list, struct rnh, rnh_list_item);
 DECLARE_LIST(re_list, struct route_entry, next);
 
 #define RIB_ROUTE_QUEUED(x)	(1 << (x))

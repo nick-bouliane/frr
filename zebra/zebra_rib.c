@@ -919,10 +919,22 @@ void zebra_rib_evaluate_rn_nexthops(struct route_node *rn, uint32_t seq,
 		 * nht resolution and as such we need to call the
 		 * nexthop tracking evaluation code
 		 */
-		frr_each_safe(rnh_list, &dest->nht, rnh) {
+		rnh = rnh_list_first(&dest->nht);
+		while (rnh) {
 			struct zebra_vrf *zvrf =
 				zebra_vrf_lookup_by_id(rnh->vrf_id);
 			struct prefix *p = &rnh->node->p;
+			struct rnh *next;
+
+			/*
+			 * The evaluation takes the entries of this next hop, one
+			 * for each client, off the list and puts them at the end
+			 * of this list or of the list of another route: the entry
+			 * to go on with is the next one of another next hop.
+			 */
+			next = rnh_list_next(&dest->nht, rnh);
+			while (next && next->node == rnh->node)
+				next = rnh_list_next(&dest->nht, next);
 
 			if (IS_ZEBRA_DEBUG_NHT_DETAILED)
 				zlog_debug(
@@ -946,12 +958,14 @@ void zebra_rib_evaluate_rn_nexthops(struct route_node *rn, uint32_t seq,
 				if (IS_ZEBRA_DEBUG_NHT_DETAILED)
 					zlog_debug(
 						"    Node processed and moved already");
+				rnh = next;
 				continue;
 			}
 
 			rnh->seqno = seq;
 			zebra_evaluate_rnh(zvrf, family2afi(p->family), 0, p,
 					   rnh->safi);
+			rnh = next;
 		}
 
 		rn = rn->parent;
@@ -971,6 +985,7 @@ void zebra_rib_evaluate_rn_nexthops(struct route_node *rn, uint32_t seq,
 int rib_gc_dest(struct route_node *rn)
 {
 	rib_dest_t *dest;
+	struct rnh *rnh;
 
 	dest = rib_dest_from_rnode(rn);
 	if (!dest)
@@ -990,6 +1005,8 @@ int rib_gc_dest(struct route_node *rn)
 				       true);
 
 	dest->rnode = NULL;
+	while ((rnh = rnh_list_pop(&dest->nht)))
+		rnh->nht_dest = NULL;
 	rnh_list_fini(&dest->nht);
 	XFREE(MTYPE_RIB_DEST, dest);
 	rn->info = NULL;
@@ -1017,10 +1034,13 @@ void zebra_node_info_cleanup(struct route_node *node)
 {
 	if (node->info) {
 		rib_dest_t *dest = node->info;
+		struct rnh *rnh;
 
 		/* Remove from update queue of FPM module */
 		hook_call(rib_shutdown, node);
 
+		while ((rnh = rnh_list_pop(&dest->nht)))
+			rnh->nht_dest = NULL;
 		rnh_list_fini(&dest->nht);
 		XFREE(MTYPE_RIB_DEST, node->info);
 	}

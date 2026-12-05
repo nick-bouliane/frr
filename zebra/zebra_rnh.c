@@ -110,30 +110,20 @@ static inline struct route_table *get_rnh_table(vrf_id_t vrfid, afi_t afi,
 
 static void zebra_rnh_remove_from_routing_table(struct rnh *rnh)
 {
-	struct zebra_vrf *zvrf = zebra_vrf_lookup_by_id(rnh->vrf_id);
-	struct route_table *table;
-	struct route_node *rn;
-	rib_dest_t *dest;
+	rib_dest_t *dest = rnh->nht_dest;
 
-	if (!zvrf)
+	if (!dest)
 		return;
 
-	table = zvrf->table[rnh->afi][rnh->safi];
-	if (!table)
-		return;
+	if (IS_ZEBRA_DEBUG_NHT_DETAILED) {
+		struct vrf *vrf = vrf_lookup_by_id(rnh->vrf_id);
 
-	rn = route_node_match(table, &rnh->resolved_route);
-	if (!rn)
-		return;
+		zlog_debug("%s: %s(%u):%pRN removed from tracking on %pRN", __func__,
+			   VRF_LOGNAME(vrf), rnh->vrf_id, rnh->node, dest->rnode);
+	}
 
-	if (IS_ZEBRA_DEBUG_NHT_DETAILED)
-		zlog_debug("%s: %s(%u):%pRN removed from tracking on %pRN",
-			   __func__, VRF_LOGNAME(zvrf->vrf), rnh->vrf_id,
-			   rnh->node, rn);
-
-	dest = rib_dest_from_rnode(rn);
 	rnh_list_del(&dest->nht, rnh);
-	route_unlock_node(rn);
+	rnh->nht_dest = NULL;
 }
 
 static void zebra_rnh_store_in_routing_table(struct rnh *rnh)
@@ -161,6 +151,7 @@ static void zebra_rnh_store_in_routing_table(struct rnh *rnh)
 
 	dest = rib_dest_from_rnode(rn);
 	rnh_list_add_tail(&dest->nht, rnh);
+	rnh->nht_dest = dest;
 	route_unlock_node(rn);
 }
 
@@ -283,30 +274,9 @@ struct rnh *zebra_lookup_rnh(struct prefix *p, vrf_id_t vrfid, safi_t safi, stru
 
 void zebra_free_rnh(struct rnh *rnh)
 {
-	struct zebra_vrf *zvrf;
-	struct route_table *table;
-
 	zebra_rnh_remove_from_routing_table(rnh);
 	rnh->flags |= ZEBRA_NHT_DELETED;
 	list_delete(&rnh->zebra_pseudowire_list);
-
-	zvrf = zebra_vrf_lookup_by_id(rnh->vrf_id);
-	if (zvrf) {
-		table = zvrf->table[family2afi(rnh->resolved_route.family)][rnh->safi];
-
-		if (table) {
-			struct route_node *rern;
-
-			rern = route_node_match(table, &rnh->resolved_route);
-			if (rern) {
-				rib_dest_t *dest;
-
-				dest = rib_dest_from_rnode(rern);
-				rnh_list_del(&dest->nht, rnh);
-				route_unlock_node(rern);
-			}
-		}
-	}
 	free_state(rnh->vrf_id, rnh->state, rnh->node);
 	XFREE(MTYPE_RNH, rnh);
 }
