@@ -2774,10 +2774,13 @@ void bgp_config_write_rpkt_quanta(struct vty *vty, struct bgp *bgp)
  *
  * Furthermore, the maximums used here should correspond to
  * BGP_WRITE_PACKET_MAX and BGP_READ_PACKET_MAX.
+ *
+ * EXPERIMENT: write-quanta goes up to 1024, which is IOV_MAX, the most that
+ * one writev() takes; bgp_write() then has 24 kB of arrays on its stack.
  */
 DEFPY (bgp_wpkt_quanta,
        bgp_wpkt_quanta_cmd,
-       "[no] write-quanta (1-64)$quanta",
+       "[no] write-quanta (1-1024)$quanta",
        NO_STR
        "How many packets to write to peer socket per run\n"
        "Number of packets\n")
@@ -4999,7 +5002,7 @@ DEFUN (no_bgp_default_local_preference,
 
 DEFUN (bgp_default_subgroup_pkt_queue_max,
        bgp_default_subgroup_pkt_queue_max_cmd,
-       "bgp default subgroup-pkt-queue-max (20-100)",
+       "bgp default subgroup-pkt-queue-max (20-10000)",
        BGP_STR
        "Configure BGP defaults\n"
        "subgroup-pkt-queue-max\n"
@@ -5018,7 +5021,7 @@ DEFUN (bgp_default_subgroup_pkt_queue_max,
 
 DEFUN (no_bgp_default_subgroup_pkt_queue_max,
        no_bgp_default_subgroup_pkt_queue_max_cmd,
-       "no bgp default subgroup-pkt-queue-max [(20-100)]",
+       "no bgp default subgroup-pkt-queue-max [(20-10000)]",
        NO_STR
        BGP_STR
        "Configure BGP defaults\n"
