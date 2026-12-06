@@ -114,7 +114,11 @@ static void bpacket_queue_add_packet(struct bpacket_queue *q,
  */
 static struct stream *bpacket_queue_share(struct bpacket_queue *q, struct stream *s)
 {
+	struct update_subgroup *subgrp = container_of(q, struct update_subgroup, pkt_queue);
 	struct stream *shared = NULL;
+
+	if (subgrp->peer_count < BGP_SHARED_BUF_MIN_PEERS)
+		return s;
 
 	if (q->chunk)
 		shared = stream_chunk_dup(q->chunk, s);

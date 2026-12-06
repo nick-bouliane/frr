@@ -148,6 +148,13 @@ struct bpacket_queue {
 	struct stream_chunk *chunk;
 };
 
+/*
+ * "bgp shared-update-buffer": a subgroup with fewer peers than this keeps
+ * packets with their own data. It has little to share, and a chunk costs a
+ * file and its pages: too much when there are thousands of small subgroups.
+ */
+#define BGP_SHARED_BUF_MIN_PEERS 16
+
 struct update_group {
 	/* back pointer to the BGP instance */
 	struct bgp *bgp;
