@@ -1766,14 +1766,18 @@ static void bgp_gr_mark_for_deferred_selection(struct bgp *bgp)
 	struct peer *peer;
 	afi_t afi;
 	safi_t safi;
+	bool gr_peer;
 
 	/*
-	 * Mark all peers in the instance for EOR wait for the
-	 * AFI/SAFI supported for GR.
+	 * Mark the peers in the instance that GR is enabled for, for EOR
+	 * wait for the AFI/SAFI supported for GR. No EOR is awaited from
+	 * the other peers, see bgp_gr_check_all_eors().
 	 */
 	for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
+		gr_peer = !!CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART);
+
 		FOREACH_AFI_SAFI_NSF (afi, safi) {
-			if (bgp_gr_supported_for_afi_safi(afi, safi))
+			if (gr_peer && bgp_gr_supported_for_afi_safi(afi, safi))
 				SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_GR_WAIT_EOR);
 			else
 				UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_GR_WAIT_EOR);
