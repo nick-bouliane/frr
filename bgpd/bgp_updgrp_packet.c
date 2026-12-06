@@ -107,6 +107,38 @@ static void bpacket_queue_add_packet(struct bpacket_queue *q,
 }
 
 /*
+ * "bgp shared-update-buffer": the packets of a queue are kept back to back in
+ * chunks, so that the I/O pthread can write the packets that it has for a
+ * peer as one piece, see bgp_writev_streams(). Returns the stream to keep,
+ * which is the one given when there is no chunk to be had.
+ */
+static struct stream *bpacket_queue_share(struct bpacket_queue *q, struct stream *s)
+{
+	struct stream *shared = NULL;
+
+	if (q->chunk)
+		shared = stream_chunk_dup(q->chunk, s);
+
+	if (!shared) {
+		stream_chunk_free(q->chunk);
+		q->chunk = stream_chunk_new(MAX(bm->shared_buf_size, stream_get_endp(s)));
+		if (q->chunk) {
+			bm->shared_buf_chunks++;
+			shared = stream_chunk_dup(q->chunk, s);
+		}
+	}
+
+	if (!shared) {
+		bm->shared_buf_failed++;
+		return s;
+	}
+
+	stream_free(s);
+
+	return shared;
+}
+
+/*
  * Adds a packet to the bpacket_queue.
  *
  * The stream passed is consumed by this function. So, the caller should
@@ -119,6 +151,8 @@ struct bpacket *bpacket_queue_add(struct bpacket_queue *q, struct stream *s,
 	struct bpacket *pkt;
 	struct bpacket *last_pkt;
 
+	if (s && bm->shared_buf_size)
+		s = bpacket_queue_share(q, s);
 
 	pkt = bpacket_alloc();
 	if (TAILQ_EMPTY(&(q->pkts))) {
@@ -211,6 +245,9 @@ void bpacket_queue_cleanup(struct bpacket_queue *q)
 	while ((pkt = bpacket_queue_remove(q))) {
 		bpacket_free(pkt);
 	}
+
+	stream_chunk_free(q->chunk);
+	q->chunk = NULL;
 }
 
 /*

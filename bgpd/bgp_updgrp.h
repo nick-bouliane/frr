@@ -143,6 +143,9 @@ struct bpacket_queue {
 	unsigned int curr_count;
 	unsigned int hwm_count;
 	unsigned int max_count_reached_count;
+
+	/* "bgp shared-update-buffer": where the next packets of the queue go */
+	struct stream_chunk *chunk;
 };
 
 struct update_group {

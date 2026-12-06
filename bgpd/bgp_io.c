@@ -9,6 +9,7 @@
 #include <zebra.h>
 #include <pthread.h>		// for pthread_mutex_unlock, pthread_mutex_lock
 #include <sys/uio.h>		// for writev
+#include <sys/sendfile.h>
 
 #include "frr_pthread.h"
 #include "linklist.h"		// for list_delete, list_delete_all_node, lis...
@@ -411,6 +412,75 @@ done:
  * The return value is equal to the number of packets written
  * (which may be zero).
  */
+/*
+ * writev() for the streams of an output queue: iov[i] is what is left to
+ * write of streams[i].
+ *
+ * Streams that follow each other in a chunk, see "bgp shared-update-buffer",
+ * are written as one piece: with sendfile(), which lets the kernel send the
+ * pages of the chunk, the same ones for every peer, or with write(), which
+ * copies them. The other streams are written with writev().
+ *
+ * Returns what writev() does: the number of bytes taken from the start of
+ * iov, or -1 with errno when nothing was taken.
+ */
+static ssize_t bgp_writev_streams(int fd, struct stream **streams, struct iovec *iov,
+				  unsigned int iovsz)
+{
+	ssize_t total = 0, num;
+	unsigned int i = 0, n;
+	size_t len;
+
+	while (i < iovsz) {
+		struct stream_chunk *chunk = streams[i]->chunk;
+
+		len = iov[i].iov_len;
+		n = 1;
+
+		if (chunk) {
+			while (i + n < iovsz && streams[i + n]->chunk == chunk &&
+			       (unsigned char *)iov[i].iov_base + len == iov[i + n].iov_base) {
+				len += iov[i + n].iov_len;
+				n++;
+			}
+
+			if (bm->shared_buf_sendfile) {
+				off_t off = (unsigned char *)iov[i].iov_base - chunk->map;
+
+				num = sendfile(fd, chunk->fd, &off, len);
+				if (num == 0) {
+					errno = EIO;
+					num = -1;
+				}
+			} else {
+				num = write(fd, iov[i].iov_base, len);
+			}
+		} else {
+			while (i + n < iovsz && !streams[i + n]->chunk) {
+				len += iov[i + n].iov_len;
+				n++;
+			}
+
+			num = writev(fd, &iov[i], n);
+		}
+
+		if (num < 0) {
+			/* what stopped it is seen again by the next call */
+			if (total)
+				break;
+			return -1;
+		}
+
+		total += num;
+		if ((size_t)num != len)
+			break;
+
+		i += n;
+	}
+
+	return total;
+}
+
 static uint16_t bgp_write(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
@@ -462,7 +532,7 @@ static uint16_t bgp_write(struct peer_connection *connection)
 	total_written = 0;
 
 	do {
-		num = writev(connection->fd, iov, iovsz);
+		num = bgp_writev_streams(connection->fd, streams, iov, iovsz);
 
 		if (num < 0) {
 			if (!ERRNO_IO_RETRY(errno)) {

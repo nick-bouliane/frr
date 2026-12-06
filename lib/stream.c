@@ -7,6 +7,7 @@
 #include <zebra.h>
 #include <stddef.h>
 #include <pthread.h>
+#include <sys/mman.h>
 
 #include "stream.h"
 #include "memory.h"
@@ -23,6 +24,7 @@
 
 DEFINE_MTYPE_STATIC(LIB, STREAM, "Stream");
 DEFINE_MTYPE_STATIC(LIB, STREAM_FIFO, "Stream FIFO");
+DEFINE_MTYPE_STATIC(LIB, STREAM_CHUNK, "Stream chunk");
 
 /* Tests whether a position is valid */
 #define GETP_VALID(S, G) ((G) <= (S)->endp)
@@ -104,7 +106,80 @@ struct stream *stream_new(size_t size)
 	s->next = NULL;
 	s->size = size;
 	s->allow_expansion = false;
+	s->chunk = NULL;
 	atomic_init(&s->refcnt, 1);
+	return s;
+}
+
+struct stream_chunk *stream_chunk_new(size_t size)
+{
+#ifdef MFD_CLOEXEC
+	struct stream_chunk *chunk;
+	unsigned char *map;
+	int fd;
+
+	fd = memfd_create("frr-stream-chunk", MFD_CLOEXEC);
+	if (fd < 0)
+		return NULL;
+
+	if (ftruncate(fd, size) < 0) {
+		close(fd);
+		return NULL;
+	}
+
+	map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) {
+		close(fd);
+		return NULL;
+	}
+
+	chunk = XCALLOC(MTYPE_STREAM_CHUNK, sizeof(*chunk));
+	chunk->fd = fd;
+	chunk->map = map;
+	chunk->size = size;
+	atomic_init(&chunk->refcnt, 1);
+
+	return chunk;
+#else
+	return NULL;
+#endif
+}
+
+void stream_chunk_free(struct stream_chunk *chunk)
+{
+	if (!chunk)
+		return;
+
+	if (atomic_fetch_sub_explicit(&chunk->refcnt, 1, memory_order_acq_rel) != 1)
+		return;
+
+	munmap(chunk->map, chunk->size);
+	close(chunk->fd);
+	XFREE(MTYPE_STREAM_CHUNK, chunk);
+}
+
+struct stream *stream_chunk_dup(struct stream_chunk *chunk, const struct stream *src)
+{
+	struct stream *s;
+	size_t len = src->endp;
+
+	if (!len || len > chunk->size - chunk->used)
+		return NULL;
+
+	s = XMALLOC(MTYPE_STREAM, sizeof(struct stream));
+	s->data = chunk->map + chunk->used;
+	memcpy(s->data, src->data, len);
+	chunk->used += len;
+
+	s->getp = src->getp;
+	s->endp = len;
+	s->size = len;
+	s->next = NULL;
+	s->allow_expansion = false;
+	s->chunk = chunk;
+	atomic_init(&s->refcnt, 1);
+	atomic_fetch_add_explicit(&chunk->refcnt, 1, memory_order_relaxed);
+
 	return s;
 }
 
@@ -137,7 +212,10 @@ void stream_free(struct stream *s)
 	if (atomic_fetch_sub_explicit(&s->refcnt, 1, memory_order_acq_rel) != 1)
 		return;
 
-	XFREE(MTYPE_STREAM, s->data);
+	if (s->chunk)
+		stream_chunk_free(s->chunk);
+	else
+		XFREE(MTYPE_STREAM, s->data);
 	XFREE(MTYPE_STREAM, s);
 }
 
@@ -150,7 +228,10 @@ void stream_free_n(struct stream *s, uint32_t n)
 	if (atomic_fetch_sub_explicit(&s->refcnt, n, memory_order_acq_rel) != n)
 		return;
 
-	XFREE(MTYPE_STREAM, s->data);
+	if (s->chunk)
+		stream_chunk_free(s->chunk);
+	else
+		XFREE(MTYPE_STREAM, s->data);
 	XFREE(MTYPE_STREAM, s);
 }
 
@@ -211,6 +292,7 @@ size_t stream_resize_inplace(struct stream **sptr, size_t newsize)
 
 	STREAM_VERIFY_SANE(orig);
 
+	assert(!orig->chunk);
 	orig->data = XREALLOC(MTYPE_STREAM, orig->data, newsize);
 
 	orig->size = newsize;
@@ -243,6 +325,7 @@ static void stream_expand(struct stream *s, size_t expand_size)
 	/* Calculate new total size */
 	new_size = s->size + actual_expand_size;
 	/* Reallocate the data buffer */
+	assert(!s->chunk);
 	s->data = XREALLOC(MTYPE_STREAM, s->data, new_size);
 
 	/* Update the stream's data size */

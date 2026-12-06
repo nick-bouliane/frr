@@ -97,6 +97,24 @@ extern "C" {
  * themselves and read with the stream_get..._from() functions.
  */
 
+/*
+ * A chunk holds the data of streams one after the other, in memory that a
+ * file which lives in memory only backs. Streams that were made one after the
+ * other in a chunk can be written as one piece, and with sendfile(), which
+ * lets the kernel send the pages of the chunk instead of a copy of them.
+ *
+ * The owner of a chunk makes the streams, in one thread. The streams are
+ * shared ones: read only. The chunk goes away when its owner and all its
+ * streams have let go of it.
+ */
+struct stream_chunk {
+	int fd;
+	unsigned char *map;
+	size_t size;
+	size_t used;
+	atomic_uint_fast32_t refcnt;
+};
+
 /* Stream buffer. */
 struct stream {
 	struct stream *next;
@@ -111,6 +129,8 @@ struct stream {
 	size_t size;	       /* size of data segment */
 	bool allow_expansion;  /* whether stream can be expanded */
 	unsigned char *data;   /* data pointer */
+	/* the chunk that the data is a part of; NULL: the data is its own */
+	struct stream_chunk *chunk;
 
 	/*
 	 * The holders of a shared stream change the reference count, each in
@@ -170,6 +190,13 @@ extern struct stream *stream_new_expandable(size_t);
  */
 extern struct stream *stream_ref(struct stream *s);
 extern struct stream *stream_ref_n(struct stream *s, uint32_t n);
+
+/* A new chunk of the given size, NULL when there is none to be had */
+extern struct stream_chunk *stream_chunk_new(size_t size);
+/* The owner lets go of its chunk */
+extern void stream_chunk_free(struct stream_chunk *chunk);
+/* A stream in the chunk with the content of src, NULL when it does not fit */
+extern struct stream *stream_chunk_dup(struct stream_chunk *chunk, const struct stream *src);
 
 /*
  * Drop a reference on a stream, releasing it if that was the last one.

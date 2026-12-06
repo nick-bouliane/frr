@@ -13288,6 +13288,14 @@ static void bgp_show_outq_full_summary(struct vty *vty, json_object *json)
 			json_object_int_add(json, "bgpOutputQueueFullLastTimerMsecs",
 					    (now - last) / 1000);
 		json_object_int_add(json, "bgpOutputQueuePackets", bgp_outq_total());
+		if (bm->shared_buf_size) {
+			json_object_string_add(json, "bgpSharedUpdateBuffer",
+						       bm->shared_buf_sendfile ? "sendfile" : "copy");
+			json_object_int_add(json, "bgpSharedUpdateBufferKbytes",
+						    bm->shared_buf_size / 1024);
+			json_object_int_add(json, "bgpSharedUpdateBufferChunks", bm->shared_buf_chunks);
+			json_object_int_add(json, "bgpSharedUpdateBufferFailed", bm->shared_buf_failed);
+		}
 		if (bm->outq_mark_high) {
 			json_object_int_add(json, "bgpOutputQueueWatermarkHigh", bm->outq_mark_high);
 			json_object_int_add(json, "bgpOutputQueueWatermarkLow", bm->outq_mark_low);
@@ -13300,6 +13308,11 @@ static void bgp_show_outq_full_summary(struct vty *vty, json_object *json)
 	}
 
 	vty_out(vty, "BGP Output Queue Packets: %u\n", bgp_outq_total());
+	if (bm->shared_buf_size)
+		vty_out(vty,
+			"BGP Shared Update Buffer: %s, chunks of %u kilobytes, %u made, %u packets without one\n",
+			bm->shared_buf_sendfile ? "sendfile" : "copy", bm->shared_buf_size / 1024,
+			bm->shared_buf_chunks, bm->shared_buf_failed);
 	if (bm->outq_mark_high) {
 		vty_out(vty, "BGP Output Queue Watermark: high %u, low %u packets per established peer\n",
 			bm->outq_mark_high, bm->outq_mark_low);
@@ -22385,6 +22398,10 @@ int bgp_config_write(struct vty *vty)
 	if (bm->tcp_notsent_lowat)
 		vty_out(vty, "bgp tcp-notsent-lowat %u\n", bm->tcp_notsent_lowat);
 
+	if (bm->shared_buf_size)
+		vty_out(vty, "bgp shared-update-buffer %s %u\n",
+			bm->shared_buf_sendfile ? "sendfile" : "copy", bm->shared_buf_size / 1024);
+
 	if (bm->io_threads != BGP_DEFAULT_IO_THREADS)
 		vty_out(vty, "bgp io-threads %u\n", bm->io_threads);
 
@@ -23365,6 +23382,37 @@ DEFPY (no_bgp_tcp_notsent_lowat,
 	return CMD_SUCCESS;
 }
 
+DEFPY (bgp_shared_update_buffer,
+       bgp_shared_update_buffer_cmd,
+       "bgp shared-update-buffer <sendfile|copy>$how [(16-1048576)$kb]",
+       BGP_STR
+       "Keep the packets of an update subgroup back to back in memory\n"
+       "The kernel sends that memory itself, the same for every peer\n"
+       "The kernel copies that memory for each peer, a run of packets at a time\n"
+       "Size of a piece of that memory in kilobytes\n")
+{
+	bm->shared_buf_size = (kb ? kb : 1024) * 1024;
+	bm->shared_buf_sendfile = !strcmp(how, "sendfile");
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (no_bgp_shared_update_buffer,
+       no_bgp_shared_update_buffer_cmd,
+       "no bgp shared-update-buffer [<sendfile|copy> [(16-1048576)]]",
+       NO_STR
+       BGP_STR
+       "Keep the packets of an update subgroup back to back in memory\n"
+       "The kernel sends that memory itself, the same for every peer\n"
+       "The kernel copies that memory for each peer, a run of packets at a time\n"
+       "Size of a piece of that memory in kilobytes\n")
+{
+	bm->shared_buf_size = 0;
+	bm->shared_buf_sendfile = false;
+
+	return CMD_SUCCESS;
+}
+
 DEFPY (bgp_outq_watermark,
        bgp_outq_watermark_cmd,
        "bgp output-queue-watermark high (1-4294967295)$high low (0-4294967295)$low",
@@ -23522,6 +23570,8 @@ void bgp_vty_init(void)
 	install_element(CONFIG_NODE, &bgp_outq_limit_cmd);
 	install_element(CONFIG_NODE, &no_bgp_outq_limit_cmd);
 	install_element(CONFIG_NODE, &bgp_outq_watermark_cmd);
+	install_element(CONFIG_NODE, &bgp_shared_update_buffer_cmd);
+	install_element(CONFIG_NODE, &no_bgp_shared_update_buffer_cmd);
 	install_element(CONFIG_NODE, &bgp_tcp_notsent_lowat_cmd);
 	install_element(CONFIG_NODE, &no_bgp_tcp_notsent_lowat_cmd);
 	install_element(CONFIG_NODE, &no_bgp_outq_watermark_cmd);

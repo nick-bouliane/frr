@@ -391,6 +391,18 @@ struct bgp_master {
 	int64_t outq_held_since;
 	uint64_t outq_held_usec;
 
+	/*
+	 * "bgp shared-update-buffer": the packets of an update subgroup are
+	 * kept back to back in chunks of this many bytes (0: each packet has
+	 * memory of its own), and a run of them is sent with sendfile() or
+	 * with write().
+	 */
+	uint32_t shared_buf_size;
+	bool shared_buf_sendfile;
+	/* chunks made, and packets that got none; main pthread */
+	uint32_t shared_buf_chunks;
+	uint32_t shared_buf_failed;
+
 	/* Slow peers, see bgp_slow_peer.c */
 	struct bgp_slow_peer_summary slow_peer;
 
