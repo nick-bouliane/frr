@@ -216,7 +216,7 @@ static void bgp_outq_mark_released(struct event *event)
 			resume = false;
 			frr_with_mutex (&connection->io_mtx) {
 				if (CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) &&
-				    stream_ring_count(connection->obuf) < bgp_outq_peer_limit()) {
+				    stream_ring_pkts(connection->obuf) < bgp_outq_peer_limit()) {
 					UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 					resume = true;
 				}
@@ -518,7 +518,7 @@ static void bgp_packet_add_batch(struct peer_connection *connection, struct stre
 
 		for (i = 0; i < count; i++)
 			stream_ring_push(connection->obuf, batch[i]);
-		bgp_outq_full_update(connection, stream_ring_count(connection->obuf));
+		bgp_outq_full_update(connection, stream_ring_pkts(connection->obuf));
 	}
 
 	delta = now - atomic_load_explicit(&connection->last_sendq_ok, memory_order_relaxed);
@@ -856,6 +856,14 @@ void bgp_generate_updgrp_packets(struct event *event)
 	uint32_t npaf = 0;
 	uint32_t i;
 	enum bgp_af_index index;
+	/* EXPERIMENT: packets taken as a range of the chunk of their subgroup */
+	struct stream *range = NULL;
+	struct bpacket *range_next = NULL;
+	unsigned char *range_data = NULL;
+	size_t range_len = 0;
+	uint32_t range_pkts;
+	uint32_t batch_pkts = 0;
+	bool ranges;
 
 	wpq = atomic_load_explicit(&peer->bgp->wpkt_quanta,
 				   memory_order_relaxed);
@@ -905,7 +913,7 @@ void bgp_generate_updgrp_packets(struct event *event)
 		 */
 		outq_full = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) ||
 			    atomic_load_explicit(&bm->outq_held, memory_order_relaxed) ||
-			    stream_ring_count(connection->obuf) >= bgp_outq_peer_limit();
+			    stream_ring_pkts(connection->obuf) >= bgp_outq_peer_limit();
 		if (outq_full)
 			SET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 	}
@@ -928,6 +936,9 @@ void bgp_generate_updgrp_packets(struct event *event)
 	 * wpq at most: the time of each is only needed to the second.
 	 */
 	now = monotime(NULL);
+
+	ranges = bm->shared_buf_size && !BGP_DEBUG(update, UPDATE_OUT) &&
+		 !BGP_DEBUG(update, UPDATE_PREFIX);
 
 	/*
 	 * The address families of the peer are looked up once: not one comes or
@@ -1006,9 +1017,14 @@ void bgp_generate_updgrp_packets(struct event *event)
 				 * What is sent from here on comes after the
 				 * packets that the peer has taken
 				 */
+				if (range) {
+					batch[batched++] = range;
+					range = NULL;
+				}
 				if (batched) {
 					bgp_packet_add_batch(connection, batch, batched, now);
 					batched = 0;
+					batch_pkts = 0;
 				}
 
 				if (!event_is_scheduled(paf->t_announce_route)) {
@@ -1081,24 +1097,75 @@ void bgp_generate_updgrp_packets(struct event *event)
 			/* Found a packet template to send, overwrite
 			 * packet with appropriate attributes from peer
 			 * and advance peer */
+			/*
+			 * EXPERIMENT: the packets that are next to each other in
+			 * the chunk of the subgroup are taken as one range, which
+			 * is one stream on the output queue of the peer.
+			 */
+			range_pkts = 0;
+			if (ranges)
+				range_pkts = bpacket_range_for_peer(paf, &range_next, &range_data,
+									    &range_len);
+			if (range_pkts) {
+				if (range && range->chunk == next_pkt->buffer->chunk &&
+				    range->data + range->endp == range_data) {
+					range->endp += range_len;
+					range->size += range_len;
+					range->pkts += range_pkts;
+				} else {
+					if (range) {
+						batch[batched++] = range;
+						batch_pkts += range->pkts;
+						if (batched == array_size(batch)) {
+							bgp_packet_add_batch(connection, batch, batched,
+										     now);
+							batched = 0;
+							batch_pkts = 0;
+						}
+					}
+					range = stream_chunk_range(next_pkt->buffer->chunk, range_data,
+									   range_len, range_pkts);
+				}
+				s = range;
+				paf->next_pkt_to_send = range_next;
+				moved[i] = true;
+				generated += range_pkts - 1;
+				continue;
+			}
+
 			s = bpacket_reformat_for_peer(next_pkt, paf);
 			assert(s);
+			if (range) {
+				batch[batched++] = range;
+				batch_pkts += range->pkts;
+				range = NULL;
+				if (batched == array_size(batch)) {
+					bgp_packet_add_batch(connection, batch, batched, now);
+					batched = 0;
+					batch_pkts = 0;
+				}
+			}
 			batch[batched++] = s;
+			batch_pkts++;
 			if (batched == array_size(batch)) {
 				bgp_packet_add_batch(connection, batch, batched, now);
 				batched = 0;
+				batch_pkts = 0;
 			}
 			bpacket_queue_advance_peer_lazy(paf);
 			moved[i] = true;
 		}
 	} while (s && (++generated < wpq) &&
-		 (stream_ring_count(connection->obuf) + batched <= bgp_outq_peer_limit()));
+		 (stream_ring_pkts(connection->obuf) + batch_pkts + (range ? range->pkts : 0) <=
+		  bgp_outq_peer_limit()));
 
 	for (i = 0; i < npaf; i++) {
 		if (moved[i])
 			bpacket_queue_advance_peer_done(pafs[i]);
 	}
 
+	if (range)
+		batch[batched++] = range;
 	if (batched)
 		bgp_packet_add_batch(connection, batch, batched, now);
 

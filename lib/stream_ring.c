@@ -71,6 +71,9 @@ void stream_ring_push(struct stream_ring *ring, struct stream *s)
 		stream_ring_grow(ring);
 
 	ring->slots[(ring->head + count) & (ring->size - 1)] = s;
+	atomic_store_explicit(&ring->pkts,
+			      atomic_load_explicit(&ring->pkts, memory_order_relaxed) + s->pkts,
+			      memory_order_release);
 	atomic_store_explicit(&ring->count, count + 1, memory_order_release);
 }
 
@@ -85,6 +88,9 @@ struct stream *stream_ring_pop(struct stream_ring *ring)
 	s = ring->slots[ring->head];
 	ring->head = (ring->head + 1) & (ring->size - 1);
 	ring->offset = 0;
+	atomic_store_explicit(&ring->pkts,
+			      atomic_load_explicit(&ring->pkts, memory_order_relaxed) - s->pkts,
+			      memory_order_release);
 	atomic_store_explicit(&ring->count, count - 1, memory_order_release);
 
 	if (count == 1)

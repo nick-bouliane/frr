@@ -134,10 +134,18 @@ struct bpacket {
 	struct stream *med_variant[BPACKET_MED_VARIANTS];
 
 	unsigned int ver;
+
+	/*
+	 * EXPERIMENT: packets that follow each other in a chunk, and that every
+	 * peer is sent as they are, have the same run. 0: not known yet.
+	 */
+	uint32_t run;
 };
 
 struct bpacket_queue {
 	TAILQ_HEAD(pkt_queue, bpacket) pkts;
+	/* EXPERIMENT: the last run that was given to a packet */
+	uint32_t run_seq;
 
 	unsigned int conf_max_count;
 	unsigned int curr_count;
@@ -483,6 +491,8 @@ extern void bpacket_queue_show_vty(struct bpacket_queue *q, struct vty *vty);
 bool subgroup_packets_to_build(struct update_subgroup *subgrp);
 extern struct bpacket *subgroup_update_packet(struct update_subgroup *s);
 extern struct bpacket *subgroup_withdraw_packet(struct update_subgroup *s);
+extern uint32_t bpacket_range_for_peer(struct peer_af *paf, struct bpacket **nextp,
+				       unsigned char **data, size_t *len);
 extern struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 						struct peer_af *paf);
 extern void bpacket_attr_vec_arr_reset(struct bpacket_attr_vec_arr *vecarr);

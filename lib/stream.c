@@ -107,6 +107,7 @@ struct stream *stream_new(size_t size)
 	s->size = size;
 	s->allow_expansion = false;
 	s->chunk = NULL;
+	s->pkts = 1;
 	atomic_init(&s->refcnt, 1);
 	return s;
 }
@@ -177,6 +178,31 @@ struct stream *stream_chunk_dup(struct stream_chunk *chunk, const struct stream 
 	s->next = NULL;
 	s->allow_expansion = false;
 	s->chunk = chunk;
+	s->pkts = 1;
+	atomic_init(&s->refcnt, 1);
+	atomic_fetch_add_explicit(&chunk->refcnt, 1, memory_order_relaxed);
+
+	return s;
+}
+
+/*
+ * EXPERIMENT: a stream for a range of a chunk: the data of streams that were
+ * made one after the other in it. Nothing is copied.
+ */
+struct stream *stream_chunk_range(struct stream_chunk *chunk, unsigned char *data, size_t len,
+				  uint32_t pkts)
+{
+	struct stream *s;
+
+	s = XMALLOC(MTYPE_STREAM, sizeof(struct stream));
+	s->data = data;
+	s->getp = 0;
+	s->endp = len;
+	s->size = len;
+	s->next = NULL;
+	s->allow_expansion = false;
+	s->chunk = chunk;
+	s->pkts = pkts;
 	atomic_init(&s->refcnt, 1);
 	atomic_fetch_add_explicit(&chunk->refcnt, 1, memory_order_relaxed);
 

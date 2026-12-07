@@ -37,6 +37,8 @@ extern "C" {
 struct stream_ring {
 	/* number of streams on this ring */
 	atomic_size_t count;
+	/* EXPERIMENT: number of packets in the streams on this ring */
+	atomic_size_t pkts;
 
 	/*
 	 * Remainder is private to stream_ring
@@ -146,6 +148,12 @@ extern void stream_ring_clean(struct stream_ring *ring);
 static inline size_t stream_ring_count(struct stream_ring *ring)
 {
 	return atomic_load_explicit(&ring->count, memory_order_acquire);
+}
+
+/* EXPERIMENT: the number of packets on a stream_ring, from any thread */
+static inline size_t stream_ring_pkts(struct stream_ring *ring)
+{
+	return atomic_load_explicit(&ring->pkts, memory_order_acquire);
 }
 
 /*

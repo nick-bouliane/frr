@@ -131,6 +131,8 @@ struct stream {
 	unsigned char *data;   /* data pointer */
 	/* the chunk that the data is a part of; NULL: the data is its own */
 	struct stream_chunk *chunk;
+	/* EXPERIMENT: the packets that the data holds, see stream_chunk_range() */
+	uint32_t pkts;
 
 	/*
 	 * The holders of a shared stream change the reference count, each in
@@ -197,6 +199,9 @@ extern struct stream_chunk *stream_chunk_new(size_t size);
 extern void stream_chunk_free(struct stream_chunk *chunk);
 /* A stream in the chunk with the content of src, NULL when it does not fit */
 extern struct stream *stream_chunk_dup(struct stream_chunk *chunk, const struct stream *src);
+/* EXPERIMENT: a stream for the len bytes of the chunk at data, which hold pkts packets */
+extern struct stream *stream_chunk_range(struct stream_chunk *chunk, unsigned char *data,
+					 size_t len, uint32_t pkts);
 
 /*
  * Drop a reference on a stream, releasing it if that was the last one.

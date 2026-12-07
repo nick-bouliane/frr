@@ -456,6 +456,82 @@ void bpacket_queue_show_vty(struct bpacket_queue *q, struct vty *vty)
 	return;
 }
 
+static uint8_t bpacket_nh_verdict(struct bpacket *pkt, struct peer_af *paf);
+
+/*
+ * EXPERIMENT: the run of a packet, see struct bpacket. It is the run of the
+ * packet before it in the queue when the data of the two are next to each
+ * other in a chunk and every peer is sent both as they are.
+ */
+static uint32_t bpacket_run(struct bpacket_queue *q, struct bpacket *pkt, struct peer_af *paf)
+{
+	struct stream *s = pkt->buffer;
+	struct bpacket *prev;
+
+	if (pkt->run)
+		return pkt->run;
+
+	if (pkt->nh_verdict == BPACKET_NH_UNDECIDED)
+		pkt->nh_verdict = bpacket_nh_verdict(pkt, paf);
+
+	prev = TAILQ_PREV(pkt, pkt_queue, pkt_train);
+	if (prev && prev->run && prev->buffer && s->chunk && prev->buffer->chunk == s->chunk &&
+	    prev->buffer->data + prev->buffer->endp == s->data &&
+	    prev->nh_verdict == BPACKET_NH_SAME && pkt->nh_verdict == BPACKET_NH_SAME) {
+		pkt->run = prev->run;
+	} else {
+		if (!++q->run_seq)
+			q->run_seq = 1;
+		pkt->run = q->run_seq;
+	}
+
+	return pkt->run;
+}
+
+/*
+ * EXPERIMENT: the packets that a peer can take as one piece of the chunk of
+ * its subgroup, from the packet that it is at: that packet and the ones of
+ * the same run after it. Returns how many they are, 0 when the packet is not
+ * one that can be taken so; the data, its length and the packet after the
+ * last one are returned for the caller, which moves the peer.
+ */
+uint32_t bpacket_range_for_peer(struct peer_af *paf, struct bpacket **nextp, unsigned char **data,
+				size_t *len)
+{
+	struct bpacket_queue *q = PAF_PKTQ(paf);
+	struct bpacket *pkt = paf->next_pkt_to_send;
+	struct bpacket *last, *end, *nx;
+	uint32_t run;
+
+	if (!pkt->buffer->chunk)
+		return 0;
+
+	run = bpacket_run(q, pkt, paf);
+	if (pkt->nh_verdict != BPACKET_NH_SAME)
+		return 0;
+
+	/* The last packet that was made: the one before the sentinel */
+	last = TAILQ_LAST(&q->pkts, pkt_queue);
+	if (!last->buffer)
+		last = TAILQ_PREV(last, pkt_queue, pkt_train);
+
+	if (last && last->run == run) {
+		/* all that is left of the queue, without a look at the packets between */
+		end = last;
+	} else {
+		end = pkt;
+		while ((nx = TAILQ_NEXT(end, pkt_train)) && nx->buffer &&
+		       bpacket_run(q, nx, paf) == run)
+			end = nx;
+	}
+
+	*data = pkt->buffer->data;
+	*len = end->buffer->data + end->buffer->endp - pkt->buffer->data;
+	*nextp = TAILQ_NEXT(end, pkt_train);
+
+	return end->ver - pkt->ver + 1;
+}
+
 /*
  * Get a reference on the buffer of a packet, for a peer that is sent it as it
  * is.

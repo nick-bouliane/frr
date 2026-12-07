@@ -161,7 +161,7 @@ static void bgp_process_writes(struct event *event)
 	frr_with_mutex (&connection->io_mtx) {
 		status = bgp_write(connection);
 		reschedule = (stream_ring_count(connection->obuf) != 0);
-		bgp_outq_full_update(connection, stream_ring_count(connection->obuf));
+		bgp_outq_full_update(connection, stream_ring_pkts(connection->obuf));
 		/*
 		 * Packets are built for an update subgroup at the pace of its
 		 * slowest peer, so the peers that share a subgroup with this
@@ -172,7 +172,7 @@ static void bgp_process_writes(struct event *event)
 		 */
 		resume = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) &&
 			 !atomic_load_explicit(&bm->outq_held, memory_order_relaxed) &&
-			 stream_ring_count(connection->obuf) < bgp_outq_peer_limit();
+			 stream_ring_pkts(connection->obuf) < bgp_outq_peer_limit();
 		if (resume)
 			UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 
@@ -597,9 +597,9 @@ static uint16_t bgp_write(struct peer_connection *connection)
 						  memory_order_relaxed);
 			break;
 		case BGP_MSG_UPDATE:
-			atomic_fetch_add_explicit(&peer->update_out, 1,
+			atomic_fetch_add_explicit(&peer->update_out, s->pkts,
 						  memory_order_relaxed);
-			uo++;
+			uo += s->pkts;
 			break;
 		case BGP_MSG_NOTIFY:
 			atomic_fetch_add_explicit(&peer->notify_out, 1,
