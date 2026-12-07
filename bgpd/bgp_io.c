@@ -502,6 +502,9 @@ static uint16_t bgp_write(struct peer_connection *connection)
 
 	wpkt_quanta_old = atomic_load_explicit(&peer->bgp->wpkt_quanta,
 					       memory_order_relaxed);
+	/* EXPERIMENT: write-quanta can be more than what one writev() takes */
+	if (wpkt_quanta_old > 1024)
+		wpkt_quanta_old = 1024;
 	struct stream *ostreams[wpkt_quanta_old];
 	struct stream **streams = ostreams;
 	struct iovec iov[wpkt_quanta_old];

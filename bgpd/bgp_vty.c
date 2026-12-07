@@ -2780,7 +2780,7 @@ void bgp_config_write_rpkt_quanta(struct vty *vty, struct bgp *bgp)
  */
 DEFPY (bgp_wpkt_quanta,
        bgp_wpkt_quanta_cmd,
-       "[no] write-quanta (1-1024)$quanta",
+       "[no] write-quanta (1-65536)$quanta",
        NO_STR
        "How many packets to write to peer socket per run\n"
        "Number of packets\n")
