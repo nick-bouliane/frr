@@ -783,6 +783,13 @@ static void bgp_write_proceed_actions(struct peer_connection *connection)
 		if (!subgrp)
 			continue;
 
+		/*
+		 * Nothing to send or to build while the subgroup prepares what
+		 * it will advertise, see subgroup_coalesce_preparing().
+		 */
+		if (subgroup_coalesce_preparing(subgrp))
+			continue;
+
 		next_pkt = paf->next_pkt_to_send;
 		if (next_pkt && next_pkt->buffer) {
 			BGP_UPDGRP_EVENT_ON(connection);
@@ -956,6 +963,14 @@ void bgp_generate_updgrp_packets(struct event *event)
 		for (i = 0; i < npaf; i++) {
 			paf = pafs[i];
 			if (!PAF_SUBGRP(paf))
+				continue;
+
+			/*
+			 * No packet is built before the coalesce timer of a
+			 * subgroup that prepares what it will advertise expires:
+			 * the peers that come up until then are sent all of it.
+			 */
+			if (subgroup_coalesce_preparing(PAF_SUBGRP(paf)))
 				continue;
 
 			afi = paf->afi;

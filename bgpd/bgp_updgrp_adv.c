@@ -236,10 +236,11 @@ static int group_announce_route_walkcb(struct update_group *updgrp, void *arg)
 	UPDGRP_FOREACH_SUBGRP (updgrp, subgrp) {
 		/* An update-group that uses addpath */
 		if (addpath_capable) {
-			/* Send withdrawals without waiting for coalesting timer
-			 * to expire.
+			/* A subgroup that waits for its coalesce timer only
+			 * withdraws, without waiting for the timer to expire,
+			 * unless it prepares what it will advertise meanwhile.
 			 */
-			if (event_is_scheduled(subgrp->t_coalesce)) {
+			if (event_is_scheduled(subgrp->t_coalesce) && !subgrp->coalesce_prepare) {
 				subgrp_withdraw_stale_addpath(ctx, subgrp);
 
 				goto done;
@@ -258,10 +259,11 @@ static int group_announce_route_walkcb(struct update_group *updgrp, void *arg)
 					bgp_addpath_id_for_peer(peer, afi, safi,
 								&ctx->pi->tx_addpath));
 		} else {
-			/* Send withdrawals without waiting for coalesting timer
-			 * to expire.
+			/* A subgroup that waits for its coalesce timer only
+			 * withdraws, without waiting for the timer to expire,
+			 * unless it prepares what it will advertise meanwhile.
 			 */
-			if (event_is_scheduled(subgrp->t_coalesce)) {
+			if (event_is_scheduled(subgrp->t_coalesce) && !subgrp->coalesce_prepare) {
 				if (!ctx->pi || CHECK_FLAG(ctx->pi->flags, BGP_PATH_UNUSEABLE)) {
 					RB_FOREACH_SAFE (adj, bgp_adj_out_rb, &ctx->dest->adj_out,
 							 adj_next) {
@@ -390,6 +392,96 @@ static void updgrp_show_adj(struct bgp *bgp, afi_t afi, safi_t safi,
 	update_group_af_walk(bgp, afi, safi, updgrp_show_adj_walkcb, &ctx);
 }
 
+/*
+ * Trigger the MRAI timers of the peers of a subgroup that has updates to
+ * advertise, so the socket writes can happen.
+ */
+static void subgroup_trigger_routeadv(struct update_subgroup *subgrp)
+{
+	struct bgp *bgp = SUBGRP_INST(subgrp);
+	safi_t safi = SUBGRP_SAFI(subgrp);
+	struct peer_af *paf;
+	struct peer *peer;
+
+	SUBGRP_FOREACH_PEER (subgrp, paf) {
+		peer = PAF_PEER(paf);
+
+		/* If there are no routes in the withdraw list, set
+		 * the flag PEER_STATUS_ADV_DELAY which will allow
+		 * more routes to be sent in the update message
+		 */
+		if (bgp_fibupd_safi(safi) && BGP_SUPPRESS_FIB_ENABLED(bgp)) {
+			if (!bgp_adv_fifo_count(&subgrp->sync->withdraw))
+				SET_FLAG(peer->thread_flags, PEER_THREAD_SUBGRP_ADV_DELAY);
+			else
+				UNSET_FLAG(peer->thread_flags, PEER_THREAD_SUBGRP_ADV_DELAY);
+		}
+		bgp_adjust_routeadv(peer);
+	}
+}
+
+/*
+ * Can the subgroup prepare what it will advertise while it waits for its
+ * coalesce timer? See subgroup_announce_all().
+ */
+static bool subgroup_coalesce_can_prepare(const struct update_subgroup *subgrp)
+{
+	const struct peer *peer = SUBGRP_PEER(subgrp);
+	afi_t afi = SUBGRP_AFI(subgrp);
+	safi_t safi = SUBGRP_SAFI(subgrp);
+
+	/*
+	 * The default route is originated, as a packet, by the walk of the
+	 * table: the subgroup walks it when its coalesce timer expires.
+	 */
+	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE))
+		return false;
+
+	/*
+	 * The next hop of an IPv4 or IPv6 route that is announced to EBGP
+	 * peers is left alone when a peer of the subgroup is on the subnet of
+	 * that next hop, see subgroup_announce_check(): what is decided for a
+	 * route depends on the peers that the subgroup has, and it does not
+	 * have them all before its coalesce timer expires.
+	 */
+	if (peer->sort == BGP_PEER_EBGP && (afi == AFI_IP || afi == AFI_IP6) &&
+	    !CHECK_FLAG(peer->af_flags[afi][safi],
+			PEER_FLAG_NEXTHOP_UNCHANGED | PEER_FLAG_NEXTHOP_SELF |
+				PEER_FLAG_FORCE_NEXTHOP_SELF))
+		return false;
+
+	/*
+	 * Only a new subgroup. A subgroup that was split from another one has
+	 * the routes that its peer was sent already, and needs a refresh: a
+	 * peer cannot join it.
+	 */
+	return !subgrp->version && !subgrp->adj_count && !update_subgroup_needs_refresh(subgrp);
+}
+
+/*
+ * The subgroup no longer waits for its coalesce timer: what it prepared
+ * meanwhile can be sent.
+ */
+static void subgroup_coalesce_prepare_end(struct update_subgroup *subgrp)
+{
+	if (!subgrp->coalesce_prepare)
+		return;
+
+	subgrp->coalesce_prepare = false;
+	if (bgp_adv_fifo_count(&subgrp->sync->update))
+		subgroup_trigger_routeadv(subgrp);
+}
+
+/*
+ * The subgroup does not wait for its coalesce timer, or no longer.
+ */
+void subgroup_coalesce_cancel(struct update_subgroup *subgrp)
+{
+	event_cancel(&subgrp->t_coalesce);
+	subgrp->v_coalesce = 0;
+	subgroup_coalesce_prepare_end(subgrp);
+}
+
 static void subgroup_coalesce_timer(struct event *event)
 {
 	struct update_subgroup *subgrp;
@@ -407,7 +499,20 @@ static void subgroup_coalesce_timer(struct event *event)
 
 	subgrp->v_coalesce = 0;
 	bgp = SUBGRP_INST(subgrp);
-	subgroup_announce_route(subgrp);
+
+	if (subgrp->coalesce_prepare && !update_subgroup_needs_refresh(subgrp)) {
+		/*
+		 * The subgroup prepared what it advertises while it waited,
+		 * see subgroup_announce_all(): no walk of the table. This is
+		 * what the walk does besides.
+		 */
+		UNSET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+		update_subgroup_trigger_merge_check(subgrp, 0);
+	} else {
+		subgroup_announce_route(subgrp);
+	}
+	subgroup_coalesce_prepare_end(subgrp);
+
 	safi = SUBGRP_SAFI(subgrp);
 
 	/* While the announce_route() may kick off the route advertisement timer
@@ -548,8 +653,6 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 	struct peer *peer;
 	afi_t afi;
 	safi_t safi;
-	struct peer *adv_peer;
-	struct peer_af *paf;
 	struct bgp *bgp;
 	struct attr *attr_new;
 	bool debug;
@@ -669,29 +772,14 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 	}
 
 	/*
-	 * If the update adv list is empty, trigger the member peers'
-	 * mrai timers so the socket writes can happen.
+	 * If the update adv list is empty, trigger the MRAI timers of the
+	 * member peers so the socket writes can happen. Not for a subgroup
+	 * that prepares what it will advertise while it waits for its
+	 * coalesce timer: it is done when the wait ends, see
+	 * subgroup_coalesce_prepare_end().
 	 */
-	if (!bgp_adv_fifo_count(&subgrp->sync->update)) {
-		SUBGRP_FOREACH_PEER (subgrp, paf) {
-			/* If there are no routes in the withdraw list, set
-			 * the flag PEER_STATUS_ADV_DELAY which will allow
-			 * more routes to be sent in the update message
-			 */
-			if (bgp_fibupd_safi(safi) &&
-			    BGP_SUPPRESS_FIB_ENABLED(bgp)) {
-				adv_peer = PAF_PEER(paf);
-				if (!bgp_adv_fifo_count(
-						&subgrp->sync->withdraw))
-					SET_FLAG(adv_peer->thread_flags,
-						 PEER_THREAD_SUBGRP_ADV_DELAY);
-				else
-					UNSET_FLAG(adv_peer->thread_flags,
-						PEER_THREAD_SUBGRP_ADV_DELAY);
-			}
-			bgp_adjust_routeadv(PAF_PEER(paf));
-		}
-	}
+	if (!bgp_adv_fifo_count(&subgrp->sync->update) && !subgroup_coalesce_preparing(subgrp))
+		subgroup_trigger_routeadv(subgrp);
 
 	bgp_adv_fifo_add_tail(&subgrp->sync->update, adv);
 
@@ -1187,6 +1275,17 @@ void subgroup_announce_all(struct update_subgroup *subgrp)
 		event_add_timer_msec(bm->master, subgroup_coalesce_timer,
 				     subgrp, subgrp->v_coalesce,
 				     &subgrp->t_coalesce);
+
+		/*
+		 * The subgroup prepares what it will advertise while it waits:
+		 * the routes that are in the table by now with a walk, the
+		 * routes that are selected from now on as they are, see
+		 * group_announce_route_walkcb(). No packet is built before the
+		 * timer expires, see bgp_generate_updgrp_packets().
+		 */
+		subgrp->coalesce_prepare = subgroup_coalesce_can_prepare(subgrp);
+		if (subgrp->coalesce_prepare)
+			subgroup_announce_route(subgrp);
 	}
 }
 

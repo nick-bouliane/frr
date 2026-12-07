@@ -1813,6 +1813,17 @@ Defining Peers
    can be put into an update-group together in order to generate a single
    update for them.  The default time is 1000.
 
+   While it waits, BGP already applies the outbound policy of the
+   update-group to the routes and prepares what it will advertise, so that
+   it can send as soon as the time is over. Nothing is sent before that, and
+   the peers that come up meanwhile are still put into the update-group.
+
+   This is not done for an update-group with ``default-originate``, nor for
+   the IPv4 and IPv6 routes of EBGP peers, unless they have ``next-hop-self``
+   or ``attribute-unchanged next-hop``: whether the next hop of such a route
+   is left alone depends on the peers that the update-group has when the
+   time is over. These do the work then.
+
 .. clicmd:: bgp slow-peer detection [threshold (1-3600)]
 
    Find the peers that are slow and log it.

@@ -1384,9 +1384,18 @@ static struct update_subgroup *update_subgroup_find(struct update_group *updgrp,
 		return NULL;
 
 	UPDGRP_FOREACH_SUBGRP (updgrp, subgrp) {
-		if (subgrp->version != version
-		    || CHECK_FLAG(subgrp->sflags,
-				  SUBGRP_STATUS_DEFAULT_ORIGINATE))
+		if (CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_DEFAULT_ORIGINATE))
+			continue;
+
+		/*
+		 * A subgroup that prepares what it will advertise while it
+		 * waits for its coalesce timer has a version, but has built no
+		 * packet: what it prepared goes to all the peers that it has
+		 * when the timer expires, so a peer can still join it.
+		 */
+		if (subgrp->version != version &&
+		    !(subgroup_coalesce_preparing(subgrp) &&
+		      bpacket_queue_is_empty(SUBGRP_PKTQ(subgrp))))
 			continue;
 
 		/*
@@ -2342,8 +2351,7 @@ void update_group_adjust_peer(struct peer_af *paf)
 		if (peer_immediate_announce(peer, paf->afi, paf->safi)) {
 			update_subgroup_split_peer(paf, updgrp);
 			subgrp = paf->subgroup;
-			event_cancel(&subgrp->t_coalesce);
-			subgrp->v_coalesce = 0;
+			subgroup_coalesce_cancel(subgrp);
 			return;
 		}
 

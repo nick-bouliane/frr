@@ -3078,6 +3078,11 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 			 * no peer in the subgroup is on a shared subnet.
 			 * Note: 3rd party nexthop currently implemented for
 			 * IPv4 only.
+			 *
+			 * This depends on the peers that the subgroup has: such
+			 * a subgroup does not prepare its routes while it waits
+			 * for its coalesce timer, see
+			 * subgroup_coalesce_can_prepare().
 			 */
 			if ((p->family == AF_INET) &&
 				(!bgp_subgrp_multiaccess_check_v4(

@@ -261,6 +261,12 @@ struct update_subgroup {
 	struct event *t_coalesce;
 	uint32_t v_coalesce;
 
+	/*
+	 * The subgroup fills its Adj-RIB-Out and its advertise list while it
+	 * waits for its coalesce timer, see subgroup_announce_all().
+	 */
+	bool coalesce_prepare;
+
 	struct event *t_merge_check;
 
 	/* table version that the subgroup has caught up to. */
@@ -518,6 +524,7 @@ extern void update_group_show_packet_queue(struct bgp *bgp, afi_t afi,
 					   uint64_t id);
 extern void subgroup_announce_route(struct update_subgroup *subgrp);
 extern void subgroup_announce_all(struct update_subgroup *subgrp);
+extern void subgroup_coalesce_cancel(struct update_subgroup *subgrp);
 
 extern void subgroup_default_originate(struct update_subgroup *subgrp,
 				       bool withdraw);
@@ -683,6 +690,19 @@ static inline int advertise_list_is_empty(struct update_subgroup *subgrp)
 		return 0;
 
 	return 1;
+}
+
+/*
+ * The subgroup waits for its coalesce timer and prepares what it will
+ * advertise meanwhile, see subgroup_announce_all(): the outbound policy is
+ * applied to the routes as they are selected, and the Adj-RIB-Out and the
+ * advertise list of the subgroup are filled, so that the subgroup can send as
+ * soon as the timer expires. No packet is built before that, and the subgroup
+ * takes the peers that come up meanwhile.
+ */
+static inline bool subgroup_coalesce_preparing(const struct update_subgroup *subgrp)
+{
+	return subgrp->coalesce_prepare && event_is_scheduled(subgrp->t_coalesce);
 }
 
 /*
