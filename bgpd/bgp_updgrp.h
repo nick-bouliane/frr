@@ -146,6 +146,16 @@ struct bpacket_queue {
 	TAILQ_HEAD(pkt_queue, bpacket) pkts;
 	/* EXPERIMENT: the last run that was given to a packet */
 	uint32_t run_seq;
+	/*
+	 * EXPERIMENT: where the runs that are over end, for the peers that are
+	 * still at a packet of one: looked up once for a run, and not by each of
+	 * those peers each time it takes packets
+	 */
+#define BPACKET_RUN_END_CACHE 8
+	struct {
+		uint32_t run;
+		struct bpacket *end;
+	} run_end[BPACKET_RUN_END_CACHE];
 
 	unsigned int conf_max_count;
 	unsigned int curr_count;

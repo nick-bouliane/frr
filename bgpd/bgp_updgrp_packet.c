@@ -480,8 +480,10 @@ static uint32_t bpacket_run(struct bpacket_queue *q, struct bpacket *pkt, struct
 	    prev->nh_verdict == BPACKET_NH_SAME && pkt->nh_verdict == BPACKET_NH_SAME) {
 		pkt->run = prev->run;
 	} else {
-		if (!++q->run_seq)
+		if (!++q->run_seq) {
 			q->run_seq = 1;
+			memset(q->run_end, 0, sizeof(q->run_end));
+		}
 		pkt->run = q->run_seq;
 	}
 
@@ -518,11 +520,19 @@ uint32_t bpacket_range_for_peer(struct peer_af *paf, struct bpacket **nextp, uns
 	if (last && last->run == run) {
 		/* all that is left of the queue, without a look at the packets between */
 		end = last;
+	} else if (q->run_end[run % BPACKET_RUN_END_CACHE].run == run) {
+		/* a run that is over: where it ends was looked up before */
+		end = q->run_end[run % BPACKET_RUN_END_CACHE].end;
 	} else {
 		end = pkt;
 		while ((nx = TAILQ_NEXT(end, pkt_train)) && nx->buffer &&
 		       bpacket_run(q, nx, paf) == run)
 			end = nx;
+		if (nx && nx->buffer) {
+			/* the run is over: it ends there for all the peers */
+			q->run_end[run % BPACKET_RUN_END_CACHE].run = run;
+			q->run_end[run % BPACKET_RUN_END_CACHE].end = end;
+		}
 	}
 
 	*data = pkt->buffer->data;
