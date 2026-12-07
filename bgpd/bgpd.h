@@ -402,6 +402,9 @@ struct bgp_master {
 	/* chunks made, and packets that got none; main pthread */
 	uint32_t shared_buf_chunks;
 	uint32_t shared_buf_failed;
+	/* ranges of chunks given to peers, and the packets in them; main pthread */
+	uint64_t shared_buf_ranges;
+	uint64_t shared_buf_range_pkts;
 
 	/* Slow peers, see bgp_slow_peer.c */
 	struct bgp_slow_peer_summary slow_peer;

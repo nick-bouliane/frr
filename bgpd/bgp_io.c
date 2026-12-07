@@ -481,6 +481,9 @@ static ssize_t bgp_writev_streams(int fd, struct stream **streams, struct iovec 
 	return total;
 }
 
+/* The most that bgp_write() takes from an output queue in one go, about */
+#define BGP_WRITE_BYTES_MAX (256 * 1024 * 1024)
+
 static uint16_t bgp_write(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
@@ -498,6 +501,8 @@ static uint16_t bgp_write(struct peer_connection *connection)
 	unsigned int strmsz;
 	unsigned int total_written;
 	size_t offset = 0;
+	size_t offset_start = 0;
+	bool range_progress = false;
 	time_t now;
 
 	wpkt_quanta_old = atomic_load_explicit(&peer->bgp->wpkt_quanta,
@@ -515,7 +520,13 @@ static uint16_t bgp_write(struct peer_connection *connection)
 		goto done;
 
 	count = iovsz = 0;
-	while (count < wpkt_quanta_old && iovsz < array_size(iov) && s) {
+	/*
+	 * A stream can be a range of a chunk, see stream_chunk_range(), which is
+	 * as big as a chunk at most: what is taken in one go stays far under
+	 * what writenum can hold.
+	 */
+	while (count < wpkt_quanta_old && iovsz < array_size(iov) && s &&
+	       writenum < BGP_WRITE_BYTES_MAX) {
 		ostreams[iovsz] = s;
 		iov[iovsz].iov_base = STREAM_DATA(s) + s->getp;
 		iov[iovsz].iov_len = STREAM_READABLE(s);
@@ -527,6 +538,7 @@ static uint16_t bgp_write(struct peer_connection *connection)
 
 	/* Skip the part of the first packet that was written earlier */
 	offset = stream_ring_get_offset(connection->obuf);
+	offset_start = offset;
 	iov[0].iov_base = STREAM_DATA(ostreams[0]) + ostreams[0]->getp + offset;
 	iov[0].iov_len -= offset;
 	writenum -= offset;
@@ -645,6 +657,16 @@ static uint16_t bgp_write(struct peer_connection *connection)
 	if (offset)
 		stream_ring_set_offset(connection->obuf, offset);
 
+	/*
+	 * A stream that is a range of packets can take a slow peer a long time:
+	 * what the peer took of it is progress of the queue, like a packet is.
+	 */
+	if (offset > (total_written ? 0 : offset_start)) {
+		s = stream_ring_peek(connection->obuf, 0);
+		if (s && s->pkts > 1)
+			range_progress = true;
+	}
+
 done : {
 	now = monotime(NULL);
 	/*
@@ -660,6 +682,8 @@ done : {
 	if (update_last_write) {
 		atomic_store_explicit(&peer->last_write, now,
 				      memory_order_relaxed);
+		atomic_store_explicit(&connection->last_sendq_ok, now, memory_order_relaxed);
+	} else if (range_progress) {
 		atomic_store_explicit(&connection->last_sendq_ok, now, memory_order_relaxed);
 	}
 }

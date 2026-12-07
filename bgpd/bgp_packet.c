@@ -1107,6 +1107,8 @@ void bgp_generate_updgrp_packets(struct event *event)
 				range_pkts = bpacket_range_for_peer(paf, &range_next, &range_data,
 									    &range_len);
 			if (range_pkts) {
+				bm->shared_buf_ranges++;
+				bm->shared_buf_range_pkts += range_pkts;
 				if (range && range->chunk == next_pkt->buffer->chunk &&
 				    range->data + range->endp == range_data) {
 					range->endp += range_len;

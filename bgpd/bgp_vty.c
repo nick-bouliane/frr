@@ -2780,7 +2780,7 @@ void bgp_config_write_rpkt_quanta(struct vty *vty, struct bgp *bgp)
  */
 DEFPY (bgp_wpkt_quanta,
        bgp_wpkt_quanta_cmd,
-       "[no] write-quanta (1-65536)$quanta",
+       "[no] write-quanta (1-10000)$quanta",
        NO_STR
        "How many packets to write to peer socket per run\n"
        "Number of packets\n")
@@ -13295,6 +13295,9 @@ static void bgp_show_outq_full_summary(struct vty *vty, json_object *json)
 						    bm->shared_buf_size / 1024);
 			json_object_int_add(json, "bgpSharedUpdateBufferChunks", bm->shared_buf_chunks);
 			json_object_int_add(json, "bgpSharedUpdateBufferFailed", bm->shared_buf_failed);
+			json_object_int_add(json, "bgpSharedUpdateBufferRanges", bm->shared_buf_ranges);
+			json_object_int_add(json, "bgpSharedUpdateBufferRangePackets",
+						    bm->shared_buf_range_pkts);
 		}
 		if (bm->outq_mark_high) {
 			json_object_int_add(json, "bgpOutputQueueWatermarkHigh", bm->outq_mark_high);
@@ -13313,6 +13316,9 @@ static void bgp_show_outq_full_summary(struct vty *vty, json_object *json)
 			"BGP Shared Update Buffer: %s, chunks of %u kilobytes, %u made, %u packets without one\n",
 			bm->shared_buf_sendfile ? "sendfile" : "copy", bm->shared_buf_size / 1024,
 			bm->shared_buf_chunks, bm->shared_buf_failed);
+	if (bm->shared_buf_size)
+		vty_out(vty, "  Ranges given to peers: %" PRIu64 ", %" PRIu64 " packets in them\n",
+			bm->shared_buf_ranges, bm->shared_buf_range_pkts);
 	if (bm->outq_mark_high) {
 		vty_out(vty, "BGP Output Queue Watermark: high %u, low %u packets per established peer\n",
 			bm->outq_mark_high, bm->outq_mark_low);
