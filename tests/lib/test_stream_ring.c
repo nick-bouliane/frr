@@ -32,6 +32,7 @@ static void pop_value(struct stream_ring *ring, uint32_t value)
 int main(int argc, char **argv)
 {
 	struct stream_ring *ring, *other;
+	struct stream_chunk *chunk;
 	struct stream *s;
 	uint32_t pushed = 0;
 	uint32_t popped = 0;
@@ -126,6 +127,49 @@ int main(int argc, char **argv)
 	stream_ring_push(ring, mkstream(pushed++));
 	assert(stream_ring_count(ring) == 1);
 	pop_value(ring, popped++);
+
+	printf("Validating a range of a chunk...\n");
+	assert(stream_ring_pkts(ring) == 0);
+	chunk = stream_chunk_new(4096);
+	if (chunk) {
+		struct stream *a = mkstream(1), *b = mkstream(2), *c = mkstream(3);
+		struct stream *ca = stream_chunk_dup(chunk, a);
+		struct stream *cb = stream_chunk_dup(chunk, b);
+		struct stream *cc = stream_chunk_dup(chunk, c);
+
+		assert(ca && cb && cc);
+		/* next to each other in the chunk */
+		assert(STREAM_DATA(ca) + stream_get_endp(ca) == STREAM_DATA(cb));
+		assert(STREAM_DATA(cb) + stream_get_endp(cb) == STREAM_DATA(cc));
+		s = stream_chunk_range(chunk, STREAM_DATA(ca), 3 * sizeof(uint32_t), 3);
+		assert(stream_get_endp(s) == 3 * sizeof(uint32_t));
+		assert(stream_getl_from(s, 0) == 1);
+		assert(stream_getl_from(s, sizeof(uint32_t)) == 2);
+		assert(stream_getl_from(s, 2 * sizeof(uint32_t)) == 3);
+		/* the ring counts the packets of its streams */
+		stream_ring_push(ring, mkstream(pushed++));
+		stream_ring_push(ring, s);
+		stream_ring_push(ring, mkstream(pushed++));
+		assert(stream_ring_count(ring) == 3);
+		assert(stream_ring_pkts(ring) == 5);
+		pop_value(ring, popped++);
+		assert(stream_ring_count(ring) == 2);
+		assert(stream_ring_pkts(ring) == 4);
+		/* the range holds the chunk: the streams it covers and the maker can let go */
+		stream_free(ca);
+		stream_free(cb);
+		stream_free(cc);
+		stream_chunk_free(chunk);
+		assert(stream_ring_pop(ring) == s);
+		assert(stream_getl_from(s, 2 * sizeof(uint32_t)) == 3);
+		assert(stream_ring_pkts(ring) == 1);
+		stream_free(s);
+		pop_value(ring, popped++);
+		assert(stream_ring_pkts(ring) == 0);
+		stream_free(a);
+		stream_free(b);
+		stream_free(c);
+	}
 
 	printf("Validating a stream shared between rings...\n");
 	other = stream_ring_new();
