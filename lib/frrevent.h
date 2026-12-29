@@ -45,7 +45,7 @@ struct rusage_t {
 
 #define GETRUSAGE(X) event_getrusage(X)
 
-PREDECL_LIST(event_list);
+PREDECL_DLIST(event_list);
 PREDECL_HEAP(event_timer_list);
 
 struct xref_eventsched {
@@ -258,6 +258,16 @@ static inline bool event_is_scheduled(struct event *event)
 		return true;
 
 	return false;
+}
+
+/*
+ * True when the event waits to run: it was added with event_add_event(), or
+ * it is a timer or an I/O event that came due. Only for the pthread that owns
+ * the event loop of the event.
+ */
+static inline bool event_is_ready(const struct event *event)
+{
+	return event && (event->type == EVENT_EVENT || event->type == EVENT_READY);
 }
 
 /* Debug signal mask */

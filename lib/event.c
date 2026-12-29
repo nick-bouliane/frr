@@ -153,7 +153,7 @@ DECLARE_DLIST(epoll_revent_list, struct frr_epoll_event, rlink);
 
 #endif
 
-DECLARE_LIST(event_list, struct event, eventitem);
+DECLARE_DLIST(event_list, struct event, eventitem);
 
 struct cancel_req {
 	int flags;
