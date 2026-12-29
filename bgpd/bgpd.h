@@ -137,6 +137,8 @@ extern struct frr_pthread *bgp_io_thread(const struct peer_connection *connectio
 
 /* FIFO list for peer connections */
 PREDECL_DLIST(peer_connection_fifo);
+PREDECL_DLIST(bgp_fsm_evq);
+PREDECL_DLIST(bgp_fsm_evc);
 
 /*
  * How often and for how long an output queue was full, that is, held as many
@@ -253,6 +255,15 @@ struct bgp_master {
 	struct peer_connection_fifo_head connection_fifo;
 	struct event *e_process_packet;
 	pthread_mutex_t peer_connection_mtx;
+
+	/*
+	 * FSM events of all connections that wait to run, oldest first, see
+	 * bgp_fsm_event_add(). fsm_events_mtx guards this list and the list
+	 * of each connection: the I/O pthreads add events too.
+	 */
+	struct bgp_fsm_evq_head fsm_events;
+	struct event *t_fsm_events;
+	pthread_mutex_t fsm_events_mtx;
 
 	/* Listener addresses */
 	struct list *addresses;
@@ -1724,6 +1735,9 @@ struct peer_connection {
 	struct event *t_routeadv;
 
 	struct event *t_stop_with_notify;
+
+	/* FSM events of this connection that wait to run */
+	struct bgp_fsm_evc_head fsm_events;
 
 	/* Linkage for list connections with errors, from IO pthread */
 	struct bgp_peer_conn_errlist_item conn_err_link;

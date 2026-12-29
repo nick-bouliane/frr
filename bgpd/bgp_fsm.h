@@ -25,7 +25,7 @@ enum bgp_fsm_state_progress {
 #define BGP_EVENT_ADD(C, E)                                                     \
 	do {                                                                    \
 		if ((C)->status != Deleted)                                     \
-			event_add_event(bm->master, bgp_event, (C), (E), NULL); \
+			bgp_fsm_event_add((C), (E));                            \
 	} while (0)
 
 #define BGP_UPDATE_GROUP_TIMER_ON(T, F)                                               \
@@ -120,6 +120,12 @@ enum bgp_fsm_state_progress {
 extern void bgp_fsm_nht_update(struct peer_connection *connection,
 			       struct peer *peer, bool has_valid_nexthops);
 extern void bgp_event(struct event *event);
+extern void bgp_fsm_event_add(struct peer_connection *connection, enum bgp_fsm_events event);
+extern void bgp_fsm_events_init(struct peer_connection *connection);
+extern void bgp_fsm_events_cancel(struct peer_connection *connection);
+extern void bgp_fsm_events_cancel_ready(struct peer_connection *connection);
+extern void bgp_fsm_event_queue_init(void);
+extern void bgp_fsm_event_queue_finish(void);
 extern void bgp_event_stop_with_notify(struct event *event);
 extern int bgp_event_update(struct peer_connection *connection,
 			    enum bgp_fsm_events event);

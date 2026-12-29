@@ -2145,7 +2145,7 @@ bgp_clearing_completed(struct peer_connection *connection)
 	enum bgp_fsm_state_progress rc = bgp_stop(connection);
 
 	if (rc >= BGP_FSM_SUCCESS)
-		event_cancel_event_ready(bm->master, connection);
+		bgp_fsm_events_cancel_ready(connection);
 
 	return rc;
 }
@@ -2176,7 +2176,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	/* Can't do this in Clearing; events are used for state transitions */
 	if (connection->status != Clearing) {
 		/* Delete all existing events of the peer */
-		event_cancel_event_ready(bm->master, connection);
+		bgp_fsm_events_cancel_ready(connection);
 	}
 
 	/* Increment Dropped count. */
@@ -3357,6 +3357,152 @@ void bgp_event(struct event *e)
 	peer_unlock(peer);
 }
 
+/*
+ * FSM events that wait to run (BGP_EVENT_ADD).
+ *
+ * They are not events of the event loop: such an event has no back pointer,
+ * so to cancel the events of one connection the event loop must look at all
+ * its ready events. With many peers down at the same time that is one walk
+ * of tens of thousands of events for each peer.
+ *
+ * They are in one list for the daemon, in the order they were added, and in
+ * one list for each connection. One event of the event loop runs them.
+ */
+struct bgp_fsm_event {
+	struct bgp_fsm_evq_item qitem;
+	struct bgp_fsm_evc_item citem;
+	struct peer_connection *connection;
+	enum bgp_fsm_events event;
+};
+
+DECLARE_DLIST(bgp_fsm_evq, struct bgp_fsm_event, qitem);
+DECLARE_DLIST(bgp_fsm_evc, struct bgp_fsm_event, citem);
+DEFINE_MTYPE_STATIC(BGPD, BGP_FSM_EVENT, "BGP FSM event");
+
+static void bgp_fsm_events_run(struct event *e)
+{
+	struct bgp_fsm_event *fev;
+	struct peer_connection *connection;
+	enum bgp_fsm_events event;
+	struct peer *peer;
+	size_t count, left = 0;
+
+	/*
+	 * All the events that wait now, as when each of them was an event of
+	 * the event loop. The events that are added from here on wait for the
+	 * next run.
+	 */
+	frr_with_mutex (&bm->fsm_events_mtx) {
+		count = bgp_fsm_evq_count(&bm->fsm_events);
+	}
+
+	while (count) {
+		frr_with_mutex (&bm->fsm_events_mtx) {
+			fev = bgp_fsm_evq_pop(&bm->fsm_events);
+			if (fev)
+				bgp_fsm_evc_del(&fev->connection->fsm_events, fev);
+		}
+		if (!fev)
+			break;
+
+		connection = fev->connection;
+		event = fev->event;
+		XFREE(MTYPE_BGP_FSM_EVENT, fev);
+		count--;
+
+		peer = connection->peer;
+		peer_lock(peer);
+		bgp_event_update(connection, event);
+		peer_unlock(peer);
+	}
+
+	frr_with_mutex (&bm->fsm_events_mtx) {
+		left = bgp_fsm_evq_count(&bm->fsm_events);
+	}
+	if (left)
+		event_add_event(bm->master, bgp_fsm_events_run, NULL, 0, &bm->t_fsm_events);
+}
+
+/* Can be called from an I/O pthread */
+void bgp_fsm_event_add(struct peer_connection *connection, enum bgp_fsm_events event)
+{
+	struct bgp_fsm_event *fev = XCALLOC(MTYPE_BGP_FSM_EVENT, sizeof(*fev));
+
+	fev->connection = connection;
+	fev->event = event;
+
+	frr_with_mutex (&bm->fsm_events_mtx) {
+		bgp_fsm_evq_add_tail(&bm->fsm_events, fev);
+		bgp_fsm_evc_add_tail(&connection->fsm_events, fev);
+	}
+
+	event_add_event(bm->master, bgp_fsm_events_run, NULL, 0, &bm->t_fsm_events);
+}
+
+void bgp_fsm_events_init(struct peer_connection *connection)
+{
+	bgp_fsm_evc_init(&connection->fsm_events);
+}
+
+/* Drop the FSM events of the connection that wait to run */
+void bgp_fsm_events_cancel(struct peer_connection *connection)
+{
+	struct bgp_fsm_event *fev;
+
+	frr_with_mutex (&bm->fsm_events_mtx) {
+		while ((fev = bgp_fsm_evc_pop(&connection->fsm_events))) {
+			bgp_fsm_evq_del(&bm->fsm_events, fev);
+			XFREE(MTYPE_BGP_FSM_EVENT, fev);
+		}
+	}
+}
+
+/*
+ * Cancel all that waits to run for the connection in the main pthread: its
+ * FSM events, and its timers and I/O events that came due. A timer that is
+ * not due stays. This is what event_cancel_event_ready(bm->master,
+ * connection) did, without the walk of all the ready events of the daemon.
+ */
+void bgp_fsm_events_cancel_ready(struct peer_connection *connection)
+{
+	struct event **refs[] = {
+		&connection->t_connect,		&connection->t_delayopen,
+		&connection->t_start,		&connection->t_holdtime,
+		&connection->t_connect_check_r, &connection->t_connect_check_w,
+		&connection->t_gr_restart,	&connection->t_gr_stale,
+		&connection->t_pmax_restart,	&connection->t_routeadv,
+		&connection->t_stop_with_notify, &connection->t_generate_updgrp_packets,
+	};
+	size_t i;
+
+	bgp_fsm_events_cancel(connection);
+
+	for (i = 0; i < array_size(refs); i++) {
+		if (event_is_ready(*refs[i]))
+			event_cancel(refs[i]);
+	}
+}
+
+void bgp_fsm_event_queue_init(void)
+{
+	bgp_fsm_evq_init(&bm->fsm_events);
+	pthread_mutex_init(&bm->fsm_events_mtx, NULL);
+}
+
+void bgp_fsm_event_queue_finish(void)
+{
+	struct bgp_fsm_event *fev;
+
+	event_cancel(&bm->t_fsm_events);
+
+	frr_with_mutex (&bm->fsm_events_mtx) {
+		while ((fev = bgp_fsm_evq_pop(&bm->fsm_events))) {
+			bgp_fsm_evc_del(&fev->connection->fsm_events, fev);
+			XFREE(MTYPE_BGP_FSM_EVENT, fev);
+		}
+	}
+}
+
 int bgp_event_update(struct peer_connection *connection,
 		     enum bgp_fsm_events event)
 {
@@ -3846,7 +3992,7 @@ void bgp_event_stop_with_notify(struct event *event)
 	 * (or TCP_fatal_error, if the stuck send queue rejects the write); the
 	 * FSM then advances the state and re-arms the ConnectRetry timer like
 	 * every other stop.  Calling bgp_stop() directly here (as
-	 * bgp_stop_with_notify() does) runs event_cancel_event_ready(), which
+	 * bgp_stop_with_notify() does) runs bgp_fsm_events_cancel_ready(), which
 	 * cancels that queued event, so the state is never advanced and the peer
 	 * is left stuck in Established with fd == -1 -- a zombie session.
 	 */

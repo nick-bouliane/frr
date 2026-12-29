@@ -41,6 +41,7 @@
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_errors.h"
 #include "bgpd/bgp_filter.h"
+#include "bgpd/bgp_fsm.h"
 #include "bgpd/bgp_zebra.h"
 #include "bgpd/bgp_packet.h"
 #include "bgpd/bgp_keepalives.h"
@@ -237,6 +238,9 @@ static FRR_NORETURN void bgp_exit(int status)
 
 	/* stop pthreads */
 	bgp_pthreads_finish();
+
+	/* after the I/O pthreads, which add FSM events */
+	bgp_fsm_event_queue_finish();
 
 	/* reverse access_list_init */
 	access_list_add_hook(NULL);

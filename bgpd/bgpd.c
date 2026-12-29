@@ -1377,6 +1377,7 @@ void bgp_peer_connection_buffers_free(struct peer_connection *connection)
 
 void bgp_peer_connection_free(struct peer_connection **connection)
 {
+	bgp_fsm_events_cancel(*connection);
 	bgp_peer_connection_buffers_free(*connection);
 	pthread_mutex_destroy(&(*connection)->io_mtx);
 
@@ -1422,6 +1423,7 @@ struct peer_connection *bgp_peer_connection_new(struct peer *peer, const union s
 	connection->ibuf = stream_fifo_new();
 	connection->obuf = stream_ring_new();
 	pthread_mutex_init(&connection->io_mtx, NULL);
+	bgp_fsm_events_init(connection);
 
 	/* ibuf_work is allocated on demand in bgp_read() when needed to hold
 	 * partial packets, and freed when drained. This saves ~98KB per peer
@@ -1464,7 +1466,7 @@ static void peer_free(struct peer *peer)
 	event_cancel(&connection->t_generate_updgrp_packets);
 	event_cancel(&connection->t_stop_with_notify);
 
-	event_cancel_event_ready(bm->master, connection);
+	bgp_fsm_events_cancel_ready(connection);
 	assert(!connection->t_write);
 	assert(!connection->t_read);
 
@@ -3031,7 +3033,7 @@ int peer_delete(struct peer *peer)
 	bgp_keepalives_off(peer->connection);
 	bgp_reads_off(peer->connection);
 	bgp_writes_off(peer->connection);
-	event_cancel_event_ready(bm->master, peer->connection);
+	bgp_fsm_events_cancel_ready(peer->connection);
 	assert(!CHECK_FLAG(peer->connection->thread_flags,
 			   PEER_THREAD_WRITES_ON));
 	assert(!CHECK_FLAG(peer->connection->thread_flags,
@@ -9256,6 +9258,7 @@ void bgp_master_init(struct event_loop *master, const int buffer_size,
 	/* Initialize the peer connection FIFO list */
 	peer_connection_fifo_init(&bm->connection_fifo);
 	pthread_mutex_init(&bm->peer_connection_mtx, NULL);
+	bgp_fsm_event_queue_init();
 	pthread_mutex_init(&bm->outq_full_mtx, NULL);
 
 	zebra_announce_init(&bm->zebra_announce_head);
