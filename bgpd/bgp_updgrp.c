@@ -2079,8 +2079,8 @@ bool update_subgroup_split_slow_peer_ready(struct peer_af *paf)
 {
 	struct update_subgroup *subgrp = paf->subgroup;
 
-	/* Nobody to hold back, or moved for being slow already */
-	if (!subgrp || subgrp->peer_count < 2 || CHECK_FLAG(subgrp->flags, SUBGRP_FLAG_SLOW_PEER))
+	/* Nobody to hold back */
+	if (!subgrp || subgrp->peer_count < 2)
 		return false;
 
 	/* The peer has taken all the packets of the subgroup: it is not behind */

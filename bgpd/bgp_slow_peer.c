@@ -46,7 +46,10 @@
  * any time: each is a copy of the subgroup that its peers were in. Such a
  * subgroup is kept away from the others for as long as one of its peers is
  * slow, and is merged back like any subgroup is after that, when it has been
- * sent the same as the others.
+ * sent the same as the others. When some of its peers are not slow anymore
+ * and wait for the ones that still are, those are moved again, to another
+ * new subgroup, but not before the subgroup is as old as the threshold:
+ * peers that were moved together often stop being slow one after the other.
  *
  * Nothing is looked at when no output queue is full, which is one mutex and
  * one comparison a second for a BGP instance that this is configured for.
@@ -234,6 +237,22 @@ static struct peer_af *bgp_slow_peer_holds_back(const struct bgp *bgp, struct pe
 	return NULL;
 }
 
+/*
+ * Whether a peer of a subgroup of slow peers is not slow anymore: it goes at
+ * the pace of the peers of that subgroup that still are.
+ */
+static bool bgp_slow_peer_subgrp_has_recovered(const struct update_subgroup *subgrp)
+{
+	struct peer_af *paf;
+
+	SUBGRP_FOREACH_PEER (subgrp, paf) {
+		if (!paf->peer->slow_peer.slow)
+			return true;
+	}
+
+	return false;
+}
+
 /* The peer is found slow, because of the given address family */
 static void bgp_slow_peer_mark(struct peer *peer, struct peer_af *paf)
 {
@@ -319,6 +338,7 @@ static void bgp_slow_peer_scan(struct event *event)
 	struct peer *peer;
 	uint64_t run_usec;
 	uint32_t runs;
+	time_t age;
 	int afidx;
 
 	event_add_timer(bm->master, bgp_slow_peer_scan, bgp, BGP_SLOW_PEER_SCAN_INTERVAL,
@@ -400,10 +420,13 @@ static void bgp_slow_peer_scan(struct event *event)
 		marked = true;
 
 		/*
-		 * A slow peer: was it moved already, and if not, are there
-		 * peers waiting for it? The subgroup of the one that has been
-		 * behind for the longest is the one that its slow peers are
-		 * moved out of, one subgroup for each scan.
+		 * A slow peer: are there peers waiting for it? In the
+		 * subgroup that it was in when it was found, those are the
+		 * other peers. In a subgroup of slow peers that it was moved
+		 * to, those are the peers that are not slow anymore, and
+		 * they wait for the threshold too. The subgroup of the one
+		 * that has been behind for the longest is the one that its
+		 * slow peers are moved out of, one subgroup for each scan.
 		 */
 		for (afidx = BGP_AF_START; afidx < BGP_AF_MAX; afidx++) {
 			paf = peer->peer_af_array[afidx];
@@ -416,12 +439,18 @@ static void bgp_slow_peer_scan(struct event *event)
 					subgrp->slow_scan_split = bgp->slow_peer.scan;
 					split++;
 				}
+
+				age = monotime(NULL) - subgrp->uptime;
+				if (!bgp->slow_peer.split ||
+				    !update_subgroup_split_slow_peer_ready(paf) ||
+				    age < (time_t)bgp->slow_peer.threshold ||
+				    !bgp_slow_peer_subgrp_has_recovered(subgrp))
+					continue;
+			} else if (!bgp->slow_peer.split ||
+				   !update_subgroup_split_slow_peer_ready(paf) ||
+				   !bgp_slow_peer_minority(bgp, paf->subgroup)) {
 				continue;
 			}
-
-			if (!bgp->slow_peer.split || !update_subgroup_split_slow_peer_ready(paf) ||
-			    !bgp_slow_peer_minority(bgp, paf->subgroup))
-				continue;
 
 			if (!split_paf || sp->run_usec > split_paf->peer->slow_peer.run_usec)
 				split_paf = paf;
@@ -436,7 +465,11 @@ static void bgp_slow_peer_scan(struct event *event)
 	if (!split_paf)
 		return;
 
-	if (split >= BGP_SLOW_PEER_SPLIT_MAX) {
+	/*
+	 * Moving slow peers out of a subgroup of slow peers leaves that one
+	 * without a slow peer most of the time: it is not one more.
+	 */
+	if (split >= BGP_SLOW_PEER_SPLIT_MAX && !bgp_slow_peer_is_split(split_paf)) {
 		if (!bgp->slow_peer.split_max_logged)
 			zlog_info("%pBP: slow peer left in its %s update subgroup, there are %u update subgroups of slow peers already",
 				  split_paf->peer,

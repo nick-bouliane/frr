@@ -1877,7 +1877,9 @@ Defining Peers
    the pace of the slowest of them: nothing is sent again. That subgroup is
    kept away from the others for as long as one of its peers is a slow peer,
    and is put back with the other peers after that, when it has been sent all
-   that they have.
+   that they have. When some of its peers are not slow anymore and wait for
+   the ones that still are, those are moved again, to another new update
+   subgroup, when the first one is as old as the threshold.
 
    An update subgroup of slow peers is a copy of the one that its peers were
    in, which takes memory and the time to make it. The slow peers of one
