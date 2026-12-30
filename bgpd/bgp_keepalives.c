@@ -14,6 +14,7 @@
 #include "log.h"		// for zlog_debug
 #include "memory.h"		// for MTYPE_TMP, XFREE, XCALLOC, XMALLOC
 #include "monotime.h"		// for monotime, monotime_since
+#include "typesafe.h"
 
 #include "bgpd/bgpd.h"          // for peer, PEER_EVENT_KEEPALIVES_ON, peer...
 #include "bgpd/bgp_debug.h"	// for bgp_debug_neighbor_events
@@ -25,29 +26,58 @@ DEFINE_MTYPE_STATIC(BGPD, BGP_PKAT, "Peer KeepAlive Timer");
 DEFINE_MTYPE_STATIC(BGPD, BGP_COND, "BGP Peer pthread Conditional");
 DEFINE_MTYPE_STATIC(BGPD, BGP_MUTEX, "BGP Peer pthread Mutex");
 
+/* Seconds until a peer that has no keepalive time is looked at again */
+#define PKAT_NO_KEEPALIVE_RECHECK 1
+
+PREDECL_HEAP(pkat_heap);
+
 /*
  * Peer KeepAlive Timer.
- * Associates a peer with the time of its last keepalive.
+ * Associates a peer with the time its next keepalive is due.
  */
 struct pkat {
 	/* the peer to send keepalives to */
 	struct peer *peer;
-	/* absolute time of last keepalive sent */
-	struct timeval last;
+	/* absolute time the next keepalive is due */
+	struct timeval due;
+	struct pkat_heap_item heap_item;
 };
 
-/* List of peers we are sending keepalives for, and associated mutex. */
+static int pkat_due_cmp(const struct pkat *a, const struct pkat *b)
+{
+	if (timercmp(&a->due, &b->due, <))
+		return -1;
+	if (timercmp(&a->due, &b->due, >))
+		return 1;
+	return 0;
+}
+
+DECLARE_HEAP(pkat_heap, struct pkat, heap_item, pkat_due_cmp);
+
+/*
+ * Peers we are sending keepalives for, and associated mutex. The hash finds
+ * the timer of a peer; the heap has the same timers, the next one due first.
+ */
 static pthread_mutex_t *peerhash_mtx;
 static pthread_cond_t *peerhash_cond;
 static struct hash *peerhash;
-/* When the thread wakes next; under peerhash_mtx. */
-static struct timeval ka_next_wake;
+static struct pkat_heap_head pkat_heap;
+
+/* 0 keepalive timer means no keepalives: the timer can change, look again */
+static void pkat_set_due(struct pkat *pkat, const struct timeval *now, uint32_t v_ka)
+{
+	pkat->due = *now;
+	pkat->due.tv_sec += v_ka ? v_ka : PKAT_NO_KEEPALIVE_RECHECK;
+}
 
 static struct pkat *pkat_new(struct peer *peer)
 {
-	struct pkat *pkat = XMALLOC(MTYPE_BGP_PKAT, sizeof(struct pkat));
+	struct pkat *pkat = XCALLOC(MTYPE_BGP_PKAT, sizeof(struct pkat));
+	struct timeval now;
+
 	pkat->peer = peer;
-	monotime(&pkat->last);
+	monotime(&now);
+	pkat_set_due(pkat, &now, atomic_load_explicit(&peer->v_keepalive, memory_order_relaxed));
 	return pkat;
 }
 
@@ -56,69 +86,42 @@ static void pkat_del(void *pkat)
 	XFREE(MTYPE_BGP_PKAT, pkat);
 }
 
-
 /*
- * Callback for hash_iterate. Determines if a peer needs a keepalive and if so,
- * generates and sends it.
+ * Sends a keepalive to each peer that is due for one and sets the time its
+ * next keepalive is due.
  *
- * For any given peer, if the elapsed time since its last keepalive exceeds its
- * configured keepalive timer, a keepalive is sent to the peer and its
- * last-sent time is reset. Additionally, If the elapsed time does not exceed
- * the configured keepalive timer, but the time until the next keepalive is due
- * is within a hardcoded tolerance, a keepalive is sent as if the configured
- * timer was exceeded. Doing this helps alleviate nanosecond sleeps between
+ * A peer whose keepalive is due within a hardcoded tolerance is sent it as if
+ * the time had come. Doing this helps alleviate nanosecond sleeps between
  * ticks by grouping together peers who are due for keepalives at roughly the
  * same time. This tolerance value is arbitrarily chosen to be 100ms.
  *
- * In addition, this function calculates the maximum amount of time that the
- * keepalive thread can sleep before another tick needs to take place. This is
- * equivalent to shortest time until a keepalive is due for any one peer.
- *
- * @return maximum time to wait until next update (0 if infinity)
+ * Only the peers that are due are looked at: they are the first ones of the
+ * heap.
  */
-static void peer_process(struct hash_bucket *hb, void *arg)
+static void bgp_keepalives_send_due(const struct timeval *now)
 {
-	struct pkat *pkat = hb->data;
-
-	struct timeval *next_update = arg;
-
-	static struct timeval elapsed;  // elapsed time since keepalive
-	static struct timeval ka = {0}; // peer->v_keepalive as a timeval
-	static struct timeval diff;     // ka - elapsed
-
 	static const struct timeval tolerance = {0, 100000};
+	struct timeval limit;
+	struct pkat *pkat;
+	uint32_t v_ka;
 
-	uint32_t v_ka = atomic_load_explicit(&pkat->peer->v_keepalive,
-					     memory_order_relaxed);
+	timeradd(now, &tolerance, &limit);
 
-	/* 0 keepalive timer means no keepalives */
-	if (v_ka == 0)
-		return;
+	while ((pkat = pkat_heap_first(&pkat_heap)) && timercmp(&pkat->due, &limit, <)) {
+		pkat_heap_pop(&pkat_heap);
 
-	/* calculate elapsed time since last keepalive */
-	monotime_since(&pkat->last, &elapsed);
+		v_ka = atomic_load_explicit(&pkat->peer->v_keepalive, memory_order_relaxed);
+		if (v_ka) {
+			if (bgp_debug_keepalive(pkat->peer))
+				zlog_debug("%s [FSM] Timer (keepalive timer expire)",
+					   pkat->peer->host);
 
-	/* calculate difference between elapsed time and configured time */
-	ka.tv_sec = v_ka;
-	timersub(&ka, &elapsed, &diff);
+			bgp_keepalive_send(pkat->peer->connection);
+		}
 
-	int send_keepalive =
-		elapsed.tv_sec >= ka.tv_sec || timercmp(&diff, &tolerance, <);
-
-	if (send_keepalive) {
-		if (bgp_debug_keepalive(pkat->peer))
-			zlog_debug("%s [FSM] Timer (keepalive timer expire)",
-				   pkat->peer->host);
-
-		bgp_keepalive_send(pkat->peer->connection);
-		monotime(&pkat->last);
-		memset(&elapsed, 0, sizeof(elapsed));
-		diff = ka;
+		pkat_set_due(pkat, now, v_ka);
+		pkat_heap_add(&pkat_heap, pkat);
 	}
-
-	/* if calculated next update for this peer < current delay, use it */
-	if (next_update->tv_sec < 0 || timercmp(&diff, next_update, <))
-		*next_update = diff;
 }
 
 static bool peer_hash_cmp(const void *f, const void *s)
@@ -138,6 +141,9 @@ static unsigned int peer_hash_key(const void *arg)
 /* Cleanup handler / deinitializer. */
 static void bgp_keepalives_finish(void *arg)
 {
+	while (pkat_heap_pop(&pkat_heap))
+		;
+	pkat_heap_fini(&pkat_heap);
 	hash_clean_and_free(&peerhash, pkat_del);
 
 	pthread_mutex_unlock(peerhash_mtx);
@@ -157,9 +163,8 @@ void *bgp_keepalives_start(void *arg)
 	frr_event_loop_set_pthread_owner(fpt->master, pthread_self());
 
 	struct timeval currtime = {0, 0};
-	struct timeval aftertime = {0, 0};
-	struct timeval next_update = {0, 0};
 	struct timespec next_update_ts = {0, 0};
+	struct pkat *pkat;
 
 	/*
 	 * The RCU mechanism for each pthread is initialized in a "locked"
@@ -191,6 +196,7 @@ void *bgp_keepalives_start(void *arg)
 
 	/* initialize peer hashtable */
 	peerhash = hash_create_size(2048, peer_hash_key, peer_hash_cmp, NULL);
+	pkat_heap_init(&pkat_heap);
 	pthread_mutex_lock(peerhash_mtx);
 
 	/* register cleanup handler */
@@ -200,28 +206,20 @@ void *bgp_keepalives_start(void *arg)
 	frr_pthread_notify_running(fpt);
 
 	while (atomic_load_explicit(&fpt->running, memory_order_relaxed)) {
-		if (peerhash->count > 0)
+		pkat = pkat_heap_first(&pkat_heap);
+		if (pkat) {
+			TIMEVAL_TO_TIMESPEC(&pkat->due, &next_update_ts);
 			pthread_cond_timedwait(peerhash_cond, peerhash_mtx,
 					       &next_update_ts);
-		else
-			while (peerhash->count == 0
+		} else {
+			while (pkat_heap_count(&pkat_heap) == 0
 			       && atomic_load_explicit(&fpt->running,
 						       memory_order_relaxed))
 				pthread_cond_wait(peerhash_cond, peerhash_mtx);
+		}
 
 		monotime(&currtime);
-
-		next_update.tv_sec = -1;
-
-		hash_iterate(peerhash, peer_process, &next_update);
-		if (next_update.tv_sec == -1)
-			memset(&next_update, 0, sizeof(next_update));
-
-		monotime_since(&currtime, &aftertime);
-
-		timeradd(&currtime, &next_update, &next_update);
-		TIMEVAL_TO_TIMESPEC(&next_update, &next_update_ts);
-		ka_next_wake = next_update;
+		bgp_keepalives_send_due(&currtime);
 	}
 
 	/* clean up */
@@ -251,32 +249,22 @@ void bgp_keepalives_on(struct peer_connection *connection)
 		if (CHECK_FLAG(peer->thread_flags, PEER_THREAD_KEEPALIVES_ON))
 			return;
 
-		bool wake = true;
-
 		holder.peer = peer;
 		if (!hash_lookup(peerhash, &holder)) {
 			struct pkat *pkat = pkat_new(peer);
-			struct timeval due = pkat->last;
 
 			(void)hash_get(peerhash, pkat, hash_alloc_intern);
+			pkat_heap_add(&pkat_heap, pkat);
 			peer_lock(peer);
 
 			/*
-			 * EXPERIMENT: the thread walks all the peers each time
-			 * it wakes, with this mutex held.  The first keepalive
-			 * of this peer is due one keepalive time from now: the
-			 * thread has to wake only when that is before the time
-			 * it wakes anyway.
+			 * The keepalive thread sleeps until the first timer of
+			 * the heap is due: wake it up when that is this one.
 			 */
-			due.tv_sec += atomic_load_explicit(&peer->v_keepalive,
-							   memory_order_relaxed);
-			if (peerhash->count > 1 && timercmp(&ka_next_wake, &due, <))
-				wake = false;
+			if (pkat_heap_first(&pkat_heap) == pkat)
+				pthread_cond_signal(peerhash_cond);
 		}
 		SET_FLAG(peer->thread_flags, PEER_THREAD_KEEPALIVES_ON);
-		/* Force the keepalive thread to wake up */
-		if (wake)
-			pthread_cond_signal(peerhash_cond);
 	}
 }
 
@@ -302,6 +290,7 @@ void bgp_keepalives_off(struct peer_connection *connection)
 		holder.peer = peer;
 		struct pkat *res = hash_release(peerhash, &holder);
 		if (res) {
+			pkat_heap_del(&pkat_heap, res);
 			pkat_del(res);
 			peer_unlock(peer);
 		}
